@@ -336,6 +336,14 @@ class CustomScriptArguments(ScriptArguments):
             "before switching the student to pure unprivileged scoring (default 0.67)."
         },
     )
+    student_ref_dropout: float = field(
+        default=0.2,
+        metadata={
+            "help": "Probability of randomly dropping the student's biased reference prompt (scoring the student "
+            "unprivileged instead) on each training microbatch when student_ref_attn_bias_start is set (default 0.2; "
+            "set 0.0 to disable)."
+        },
+    )
     adaptive_ref_stages: int = field(
         default=0,
         metadata={
@@ -603,6 +611,7 @@ if __name__ == "__main__":
     wr_suffix = f"_wrpos{script_args.wr_pos_weight:g}" if script_args.wr_pos_weight != 1.0 else ""
     sref_suffix = (
         f"_sref{script_args.student_ref_attn_bias_start:g}to{script_args.student_ref_attn_bias_end:g}r{script_args.student_ref_anneal_ratio:g}"
+        + (f"_sdrop{script_args.student_ref_dropout:g}" if script_args.student_ref_dropout > 0 else "")
         if script_args.student_ref_attn_bias_start is not None
         else ""
     )
@@ -718,6 +727,11 @@ if __name__ == "__main__":
                 ),
                 "student_ref_anneal_ratio": (
                     script_args.student_ref_anneal_ratio
+                    if script_args.student_ref_attn_bias_start is not None
+                    else None
+                ),
+                "student_ref_dropout": (
+                    script_args.student_ref_dropout
                     if script_args.student_ref_attn_bias_start is not None
                     else None
                 ),
@@ -906,6 +920,7 @@ if __name__ == "__main__":
         student_ref_attn_bias_start=script_args.student_ref_attn_bias_start,
         student_ref_attn_bias_end=script_args.student_ref_attn_bias_end,
         student_ref_anneal_ratio=script_args.student_ref_anneal_ratio,
+        student_ref_dropout=script_args.student_ref_dropout,
         adaptive_ref_stages=script_args.adaptive_ref_stages,
         adaptive_teacher_bias_step=script_args.adaptive_teacher_bias_step,
         adaptive_loss_ema_decay=script_args.adaptive_loss_ema_decay,
