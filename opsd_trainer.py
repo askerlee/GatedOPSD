@@ -575,6 +575,8 @@ class OPSDTrainer(SFTTrainer):
         student_ref_attn_bias_end: float = -6.0,
         student_ref_anneal_ratio: float = 0.67,
         student_ref_dropout: float = 0.2,
+        student_ref_dropout_bias: float = -6.0,
+        student_ref_dropout_teacher_bias: float = -2.5,
         adaptive_ref_stages: int = 0,
         adaptive_teacher_bias_step: float = 0.1,
         adaptive_loss_ema_decay: float = 0.85,
@@ -599,6 +601,12 @@ class OPSDTrainer(SFTTrainer):
                 )
         if not isfinite(student_ref_dropout) or not (0.0 <= student_ref_dropout <= 1.0):
             raise ValueError(f"student_ref_dropout must be in [0, 1], got {student_ref_dropout}.")
+        if not isfinite(student_ref_dropout_bias):
+            raise ValueError(f"student_ref_dropout_bias must be finite, got {student_ref_dropout_bias}.")
+        if not isfinite(student_ref_dropout_teacher_bias):
+            raise ValueError(
+                f"student_ref_dropout_teacher_bias must be finite, got {student_ref_dropout_teacher_bias}."
+            )
         if not isfinite(teacher_meta_attn_bias_value):
             raise ValueError("teacher_meta_attn_bias_value must be finite.")
         if teacher_meta_attn_bias_value != 0.0 and not teacher_meta_field:
@@ -641,6 +649,8 @@ class OPSDTrainer(SFTTrainer):
         self.student_ref_attn_bias_end = float(student_ref_attn_bias_end)
         self.student_ref_anneal_ratio = float(student_ref_anneal_ratio)
         self.student_ref_dropout = float(student_ref_dropout)
+        self.student_ref_dropout_bias = float(student_ref_dropout_bias)
+        self.student_ref_dropout_teacher_bias = float(student_ref_dropout_teacher_bias)
         self.adaptive_ref_stages = int(adaptive_ref_stages)
         self.adaptive_teacher_bias_step = float(adaptive_teacher_bias_step)
         self.adaptive_loss_ema_decay = float(adaptive_loss_ema_decay)
@@ -1729,7 +1739,7 @@ class OPSDTrainer(SFTTrainer):
             and self.student_ref_dropout > 0.0
             and random.random() < self.student_ref_dropout
         ):
-            student_ref_bias = None
+            student_ref_bias = min(student_ref_bias, self.student_ref_dropout_bias)
             student_ref_dropped = True
 
         # === STUDENT FORWARD - Extract log-probs immediately ===
@@ -1804,6 +1814,8 @@ class OPSDTrainer(SFTTrainer):
 
         teacher_4d_attention_mask = None
         teacher_ref_bias = self._current_teacher_ref_attn_bias() if use_ref_this_step else 0.0
+        if student_ref_dropped and use_ref_this_step and self.teacher_reference_attn_bias_enabled:
+            teacher_ref_bias = min(teacher_ref_bias, self.student_ref_dropout_teacher_bias)
         if use_ref_this_step:
             t_input_ids = inputs["teacher_input_ids"]
             t_attention_mask = inputs["teacher_attention_mask"]
@@ -1974,7 +1986,9 @@ class OPSDTrainer(SFTTrainer):
         if self.teacher_reference_attn_bias_enabled and use_ref_this_step:
             self._metrics[mode]["teacher_ref_bias"].append(float(teacher_ref_bias))
         if self.student_ref_attn_bias_start is not None:
-            self._metrics[mode]["student_ref_active"].append(1.0 if student_ref_bias is not None else 0.0)
+            self._metrics[mode]["student_ref_active"].append(
+                1.0 if (student_ref_bias is not None and not student_ref_dropped) else 0.0
+            )
             if student_ref_bias is not None:
                 self._metrics[mode]["student_ref_bias"].append(float(student_ref_bias))
         if self.adaptive_ref_stages >= 2 and model.training and use_ref_this_step:

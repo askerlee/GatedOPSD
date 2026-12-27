@@ -339,9 +339,22 @@ class CustomScriptArguments(ScriptArguments):
     student_ref_dropout: float = field(
         default=0.2,
         metadata={
-            "help": "Probability of randomly dropping the student's biased reference prompt (scoring the student "
-            "unprivileged instead) on each training microbatch when student_ref_attn_bias_start is set (default 0.2; "
-            "set 0.0 to disable)."
+            "help": "Probability of applying stronger negative student ref bias (student_ref_dropout_bias) "
+            "on each training microbatch when student_ref_attn_bias_start is set (default 0.2; set 0.0 to disable)."
+        },
+    )
+    student_ref_dropout_bias: float = field(
+        default=-6.0,
+        metadata={
+            "help": "Negative attention logit bias applied to student reference tokens on dropped-out microbatches "
+            "(keeps teacher_input_ids framing/RoPE aligned while suppressing reference tokens; default -6.0)."
+        },
+    )
+    student_ref_dropout_teacher_bias: float = field(
+        default=-2.5,
+        metadata={
+            "help": "Negative attention logit bias applied to teacher reference tokens on student-ref dropped-out "
+            "microbatches (uses min(current_teacher_bias, this); default -2.5)."
         },
     )
     adaptive_ref_stages: int = field(
@@ -611,7 +624,11 @@ if __name__ == "__main__":
     wr_suffix = f"_wrpos{script_args.wr_pos_weight:g}" if script_args.wr_pos_weight != 1.0 else ""
     sref_suffix = (
         f"_sref{script_args.student_ref_attn_bias_start:g}to{script_args.student_ref_attn_bias_end:g}r{script_args.student_ref_anneal_ratio:g}"
-        + (f"_sdrop{script_args.student_ref_dropout:g}" if script_args.student_ref_dropout > 0 else "")
+        + (
+            f"_sdrop{script_args.student_ref_dropout:g}b{script_args.student_ref_dropout_bias:g}t{script_args.student_ref_dropout_teacher_bias:g}"
+            if script_args.student_ref_dropout > 0
+            else ""
+        )
         if script_args.student_ref_attn_bias_start is not None
         else ""
     )
@@ -733,6 +750,16 @@ if __name__ == "__main__":
                 "student_ref_dropout": (
                     script_args.student_ref_dropout
                     if script_args.student_ref_attn_bias_start is not None
+                    else None
+                ),
+                "student_ref_dropout_bias": (
+                    script_args.student_ref_dropout_bias
+                    if (script_args.student_ref_attn_bias_start is not None and script_args.student_ref_dropout > 0)
+                    else None
+                ),
+                "student_ref_dropout_teacher_bias": (
+                    script_args.student_ref_dropout_teacher_bias
+                    if (script_args.student_ref_attn_bias_start is not None and script_args.student_ref_dropout > 0)
                     else None
                 ),
                 "adaptive_ref_stages": script_args.adaptive_ref_stages,
@@ -921,6 +948,8 @@ if __name__ == "__main__":
         student_ref_attn_bias_end=script_args.student_ref_attn_bias_end,
         student_ref_anneal_ratio=script_args.student_ref_anneal_ratio,
         student_ref_dropout=script_args.student_ref_dropout,
+        student_ref_dropout_bias=script_args.student_ref_dropout_bias,
+        student_ref_dropout_teacher_bias=script_args.student_ref_dropout_teacher_bias,
         adaptive_ref_stages=script_args.adaptive_ref_stages,
         adaptive_teacher_bias_step=script_args.adaptive_teacher_bias_step,
         adaptive_loss_ema_decay=script_args.adaptive_loss_ema_decay,
