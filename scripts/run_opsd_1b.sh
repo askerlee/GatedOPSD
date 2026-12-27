@@ -50,7 +50,7 @@ OPSD_EVAL_HANDOFF="$eval_handoff" accelerate launch \
     --run_config qwen31b_gen1024_forkl \
     --max_steps "${OPSD_MAX_STEPS:-300}" \
     --max_completion_length 1024 \
-    --save_steps 50 \
+    --save_steps "${OPSD_SAVE_STEPS:-100}" \
     --logging_steps 2 \
     --attn_implementation flash_attention_2 \
     --torch_dtype bfloat16 \
