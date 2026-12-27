@@ -219,8 +219,18 @@ def load_vllm_model(
 
         if adapter_path.exists():
             print("LoRA weights found. Enabling LoRA support...")
+            detected_rank = 64
+            adapter_cfg_path = Path(lora_adapter_path) / "adapter_config.json"
+            if adapter_cfg_path.exists():
+                try:
+                    with open(adapter_cfg_path, "r") as f:
+                        detected_rank = int(json.load(f).get("r", 64))
+                except Exception as e:
+                    print(f"Warning: Failed to read rank from {adapter_cfg_path}: {e}")
+            max_lora_rank = max(64, detected_rank)
+            print(f"Setting vLLM max_lora_rank={max_lora_rank} (detected adapter rank r={detected_rank})")
             llm_config["enable_lora"] = True
-            llm_config["max_lora_rank"] = 64  # Adjust based on your LoRA rank
+            llm_config["max_lora_rank"] = max_lora_rank
             llm_config["max_loras"] = 1
             llm_config["max_cpu_loras"] = 1
         else:
