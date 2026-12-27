@@ -1644,6 +1644,15 @@ class OPSDTrainer(SFTTrainer):
         total_steps = max(1, int(getattr(self.state, "max_steps", 0) or getattr(self.args, "max_steps", 1)))
         step = int(getattr(self.state, "global_step", 0))
         n_st = self.adaptive_ref_stages
+        stage0_mid = max(1, total_steps // (2 * n_st))
+        if self._adapt_target_loss is None and step >= stage0_mid:
+            self._adapt_target_loss = self._adapt_ema_loss
+            if self.accelerator.is_main_process:
+                print(
+                    f"[AdaptiveRef] Step {step}: locking target_loss={self._adapt_target_loss:.5f} "
+                    f"(stage 0 midpoint EMA, stage0_mid={stage0_mid})"
+                )
+
         next_stage = min(n_st - 1, int(step * n_st // total_steps))
 
         if next_stage > self._adapt_stage:
