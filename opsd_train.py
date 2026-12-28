@@ -357,6 +357,14 @@ class CustomScriptArguments(ScriptArguments):
             "microbatches (uses min(current_teacher_bias, this); default -2.5)."
         },
     )
+    external_teacher_blend_alpha: float = field(
+        default=1.0,
+        metadata={
+            "help": "When --teacher_model_name_or_path is set, blend external teacher logits with frozen base "
+            "student logits via alpha * z_ext + (1 - alpha) * z_self (in (0, 1]; default 1.0 = pure external teacher; "
+            "e.g. 0.25 anchors 8B to 4B's manifold and damps cross-model style KL by alpha^2)."
+        },
+    )
     adaptive_ref_stages: int = field(
         default=0,
         metadata={
@@ -579,6 +587,11 @@ if __name__ == "__main__":
     # Use custom run_config if provided, otherwise generate automatic name
     ext_teacher_suffix = (
         f"_teacher-{Path(training_args.teacher_model_name_or_path.rstrip('/')).name}"
+        + (
+            f"_blend{script_args.external_teacher_blend_alpha:g}"
+            if script_args.external_teacher_blend_alpha < 1.0
+            else ""
+        )
         if training_args.teacher_model_name_or_path
         else ""
     )
@@ -711,6 +724,11 @@ if __name__ == "__main__":
                 "teacher_entropy_gate": script_args.teacher_entropy_gate,
                 "wr_pos_weight": script_args.wr_pos_weight,
                 "teacher_model_name_or_path": training_args.teacher_model_name_or_path,
+                "external_teacher_blend_alpha": (
+                    script_args.external_teacher_blend_alpha
+                    if training_args.teacher_model_name_or_path
+                    else None
+                ),
                 "teacher_use_reference": script_args.teacher_use_reference,
                 "alternate_teacher_reference": script_args.alternate_teacher_reference,
                 "use_ema_teacher": script_args.use_ema_teacher,
@@ -916,6 +934,7 @@ if __name__ == "__main__":
         teacher_entropy_gate=script_args.teacher_entropy_gate,
         wr_pos_weight=script_args.wr_pos_weight,
         external_teacher_model=external_teacher_model,
+        external_teacher_blend_alpha=script_args.external_teacher_blend_alpha,
         teacher_use_reference=script_args.teacher_use_reference,
         alternate_teacher_reference=script_args.alternate_teacher_reference,
         use_ema_teacher=script_args.use_ema_teacher,

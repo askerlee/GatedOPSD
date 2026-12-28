@@ -543,6 +543,7 @@ class OPSDTrainer(SFTTrainer):
         teacher_entropy_gate: bool = False,
         wr_pos_weight: float = 1.0,
         external_teacher_model: PreTrainedModel | nn.Module | None = None,
+        external_teacher_blend_alpha: float = 1.0,
         teacher_use_reference: bool = True,
         alternate_teacher_reference: bool = False,
         use_ema_teacher: bool = False,
@@ -606,6 +607,10 @@ class OPSDTrainer(SFTTrainer):
         if not isfinite(student_ref_dropout_teacher_bias):
             raise ValueError(
                 f"student_ref_dropout_teacher_bias must be finite, got {student_ref_dropout_teacher_bias}."
+            )
+        if not isfinite(external_teacher_blend_alpha) or not (0.0 < external_teacher_blend_alpha <= 1.0):
+            raise ValueError(
+                f"external_teacher_blend_alpha must be in (0, 1], got {external_teacher_blend_alpha}."
             )
         if not isfinite(teacher_meta_attn_bias_value):
             raise ValueError("teacher_meta_attn_bias_value must be finite.")
@@ -798,6 +803,7 @@ class OPSDTrainer(SFTTrainer):
         self.teacher_use_reference = True if self.alternate_teacher_reference else bool(teacher_use_reference)
         self._teacher_ref_call_count = 0
         self.external_teacher_model = external_teacher_model
+        self.external_teacher_blend_alpha = float(external_teacher_blend_alpha)
         if self.external_teacher_model is not None:
             self.external_teacher_model.eval()
             self.external_teacher_model.requires_grad_(False)
@@ -1864,6 +1870,41 @@ class OPSDTrainer(SFTTrainer):
                 )
 
             teacher_logits = outputs_teacher.logits[:, t_prompt_len - 1 : -1, :]
+            del outputs_teacher
+
+            if self.external_teacher_model is not None and self.external_teacher_blend_alpha < 1.0:
+                ds_plugin = getattr(self.accelerator.state, "deepspeed_plugin", None)
+                is_zero3 = ds_plugin is not None and getattr(ds_plugin, "zero_stage", 0) == 3
+                self_teacher_model = model if is_zero3 else self.accelerator.unwrap_model(model)
+                self_teacher_ctx = (
+                    self.accelerator.unwrap_model(model).disable_adapter()
+                    if is_peft_model(model)
+                    else nullcontext()
+                )
+                with self_teacher_ctx:
+                    if use_ref_this_step:
+                        with (
+                            self._teacher_sdpa_attention(self_teacher_model),
+                            self._noisy_teacher_reference(
+                                self_teacher_model,
+                                inputs.get("teacher_reference_mask"),
+                                inputs.get("apply_reference_noise", True),
+                            ),
+                        ):
+                            outputs_self_teacher = self_teacher_model(
+                                input_ids=t_input_ids,
+                                attention_mask=t_attention_mask,
+                            )
+                    else:
+                        outputs_self_teacher = self_teacher_model(
+                            input_ids=t_input_ids,
+                            attention_mask=t_attention_mask,
+                        )
+                self_teacher_logits = outputs_self_teacher.logits[:, t_prompt_len - 1 : -1, :]
+                del outputs_self_teacher
+                alpha = self.external_teacher_blend_alpha
+                teacher_logits = teacher_logits.mul(alpha).add_(self_teacher_logits, alpha=1.0 - alpha)
+                del self_teacher_logits
 
             if self.use_thinking_machines_loss:
                 teacher_log_probs = F.log_softmax(teacher_logits / self.temperature, dim=-1)
@@ -1875,7 +1916,6 @@ class OPSDTrainer(SFTTrainer):
                 teacher_logits_for_loss = teacher_logits
                 del teacher_logits
 
-            del outputs_teacher
             if teacher_4d_attention_mask is not None:
                 del teacher_4d_attention_mask, t_attention_mask
             empty_cache()
