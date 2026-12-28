@@ -807,7 +807,17 @@ def main():
             f"temp{args.temperature}",
             f"valn{args.val_n}",
         ]
-        args.output_file = str(Path("eval_results") / ("_".join(parts) + ".json"))
+        filename = "_".join(parts) + ".json"
+        if len(filename.encode("utf-8")) > 240:
+            import hashlib
+
+            digest = hashlib.sha1(filename.encode("utf-8")).hexdigest()[:10]
+            prefix = "_".join(parts[:3])
+            suffix = "_".join(parts[-4:] if args.checkpoint_dir else parts[-3:]) + ".json"
+            mid = parts[3] if args.checkpoint_dir else ""
+            budget = max(16, 240 - len(prefix) - len(suffix) - len(digest) - 4)
+            filename = f"{prefix}_{mid[:budget]}_{digest}_{suffix}"
+        args.output_file = str(Path("eval_results") / filename)
 
     print(f"Results will be saved to: {args.output_file}")
 
