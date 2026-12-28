@@ -1732,6 +1732,7 @@ class OPSDTrainer(SFTTrainer):
             use_ref_this_step = self.teacher_use_reference
 
         student_ref_bias = self._current_student_ref_attn_bias() if use_ref_this_step else None
+        nominal_student_ref_bias = student_ref_bias
         student_ref_dropped = False
         if (
             student_ref_bias is not None
@@ -1814,6 +1815,7 @@ class OPSDTrainer(SFTTrainer):
 
         teacher_4d_attention_mask = None
         teacher_ref_bias = self._current_teacher_ref_attn_bias() if use_ref_this_step else 0.0
+        nominal_teacher_ref_bias = teacher_ref_bias
         if student_ref_dropped and use_ref_this_step and self.teacher_reference_attn_bias_enabled:
             teacher_ref_bias = min(teacher_ref_bias, self.student_ref_dropout_teacher_bias)
         if use_ref_this_step:
@@ -1984,13 +1986,13 @@ class OPSDTrainer(SFTTrainer):
             self._metrics[mode]["sft_loss"].append(float(sft_loss.detach()))
         self._metrics[mode]["mixed_loss"].append(float(loss.detach()))
         if self.teacher_reference_attn_bias_enabled and use_ref_this_step:
-            self._metrics[mode]["teacher_ref_bias"].append(float(teacher_ref_bias))
+            self._metrics[mode]["teacher_ref_bias"].append(float(nominal_teacher_ref_bias))
         if self.student_ref_attn_bias_start is not None:
             self._metrics[mode]["student_ref_active"].append(
                 1.0 if (student_ref_bias is not None and not student_ref_dropped) else 0.0
             )
-            if student_ref_bias is not None:
-                self._metrics[mode]["student_ref_bias"].append(float(student_ref_bias))
+            if nominal_student_ref_bias is not None:
+                self._metrics[mode]["student_ref_bias"].append(float(nominal_student_ref_bias))
         if self.adaptive_ref_stages >= 2 and model.training and use_ref_this_step:
             if not student_ref_dropped:
                 self._adapt_step_losses.append(float(opsd_loss.detach()))
