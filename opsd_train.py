@@ -365,6 +365,22 @@ class CustomScriptArguments(ScriptArguments):
             "e.g. 0.25 anchors 8B to 4B's manifold and damps cross-model style KL by alpha^2)."
         },
     )
+    external_teacher_conf_gate: bool = field(
+        default=False,
+        metadata={
+            "help": "When --teacher_model_name_or_path is set, only apply the external teacher (at weight "
+            "external_teacher_blend_alpha) on tokens where the external teacher is strictly more confident "
+            "(lower entropy: H_ext < H_self - external_teacher_conf_margin) than the frozen base student; "
+            "elsewhere fall back to the frozen base student logits."
+        },
+    )
+    external_teacher_conf_margin: float = field(
+        default=0.1,
+        metadata={
+            "help": "Minimum entropy advantage (H_self - H_ext > margin, in nats) required for "
+            "--external_teacher_conf_gate to activate on a token (default 0.1; eliminates low-entropy phrasing noise)."
+        },
+    )
     adaptive_ref_stages: int = field(
         default=0,
         metadata={
@@ -592,6 +608,11 @@ if __name__ == "__main__":
             if script_args.external_teacher_blend_alpha < 1.0
             else ""
         )
+        + (
+            f"_confgate{script_args.external_teacher_conf_margin:g}"
+            if script_args.external_teacher_conf_gate
+            else ""
+        )
         if training_args.teacher_model_name_or_path
         else ""
     )
@@ -727,6 +748,16 @@ if __name__ == "__main__":
                 "external_teacher_blend_alpha": (
                     script_args.external_teacher_blend_alpha
                     if training_args.teacher_model_name_or_path
+                    else None
+                ),
+                "external_teacher_conf_gate": (
+                    script_args.external_teacher_conf_gate
+                    if training_args.teacher_model_name_or_path
+                    else False
+                ),
+                "external_teacher_conf_margin": (
+                    script_args.external_teacher_conf_margin
+                    if (training_args.teacher_model_name_or_path and script_args.external_teacher_conf_gate)
                     else None
                 ),
                 "teacher_use_reference": script_args.teacher_use_reference,
@@ -935,6 +966,8 @@ if __name__ == "__main__":
         wr_pos_weight=script_args.wr_pos_weight,
         external_teacher_model=external_teacher_model,
         external_teacher_blend_alpha=script_args.external_teacher_blend_alpha,
+        external_teacher_conf_gate=script_args.external_teacher_conf_gate,
+        external_teacher_conf_margin=script_args.external_teacher_conf_margin,
         teacher_use_reference=script_args.teacher_use_reference,
         alternate_teacher_reference=script_args.alternate_teacher_reference,
         use_ema_teacher=script_args.use_ema_teacher,

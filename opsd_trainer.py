@@ -544,6 +544,8 @@ class OPSDTrainer(SFTTrainer):
         wr_pos_weight: float = 1.0,
         external_teacher_model: PreTrainedModel | nn.Module | None = None,
         external_teacher_blend_alpha: float = 1.0,
+        external_teacher_conf_gate: bool = False,
+        external_teacher_conf_margin: float = 0.1,
         teacher_use_reference: bool = True,
         alternate_teacher_reference: bool = False,
         use_ema_teacher: bool = False,
@@ -611,6 +613,10 @@ class OPSDTrainer(SFTTrainer):
         if not isfinite(external_teacher_blend_alpha) or not (0.0 < external_teacher_blend_alpha <= 1.0):
             raise ValueError(
                 f"external_teacher_blend_alpha must be in (0, 1], got {external_teacher_blend_alpha}."
+            )
+        if not isfinite(external_teacher_conf_margin) or external_teacher_conf_margin < 0.0:
+            raise ValueError(
+                f"external_teacher_conf_margin must be finite and >= 0, got {external_teacher_conf_margin}."
             )
         if not isfinite(teacher_meta_attn_bias_value):
             raise ValueError("teacher_meta_attn_bias_value must be finite.")
@@ -804,6 +810,8 @@ class OPSDTrainer(SFTTrainer):
         self._teacher_ref_call_count = 0
         self.external_teacher_model = external_teacher_model
         self.external_teacher_blend_alpha = float(external_teacher_blend_alpha)
+        self.external_teacher_conf_gate = bool(external_teacher_conf_gate)
+        self.external_teacher_conf_margin = float(external_teacher_conf_margin)
         if self.external_teacher_model is not None:
             self.external_teacher_model.eval()
             self.external_teacher_model.requires_grad_(False)
@@ -1872,7 +1880,10 @@ class OPSDTrainer(SFTTrainer):
             teacher_logits = outputs_teacher.logits[:, t_prompt_len - 1 : -1, :]
             del outputs_teacher
 
-            if self.external_teacher_model is not None and self.external_teacher_blend_alpha < 1.0:
+            ext_conf_mask = None
+            if self.external_teacher_model is not None and (
+                self.external_teacher_blend_alpha < 1.0 or self.external_teacher_conf_gate
+            ):
                 ds_plugin = getattr(self.accelerator.state, "deepspeed_plugin", None)
                 is_zero3 = ds_plugin is not None and getattr(ds_plugin, "zero_stage", 0) == 3
                 self_teacher_model = model if is_zero3 else self.accelerator.unwrap_model(model)
@@ -1903,7 +1914,19 @@ class OPSDTrainer(SFTTrainer):
                 self_teacher_logits = outputs_self_teacher.logits[:, t_prompt_len - 1 : -1, :]
                 del outputs_self_teacher
                 alpha = self.external_teacher_blend_alpha
-                teacher_logits = teacher_logits.mul(alpha).add_(self_teacher_logits, alpha=1.0 - alpha)
+                if self.external_teacher_conf_gate:
+                    h_ext = self._chunked_entropy(
+                        teacher_logits, temperature=self.temperature, top_k=self.top_k_loss
+                    )
+                    h_self = self._chunked_entropy(
+                        self_teacher_logits, temperature=self.temperature, top_k=self.top_k_loss
+                    )
+                    ext_conf_mask = h_ext < (h_self - self.external_teacher_conf_margin)
+                    eff_alpha = ext_conf_mask.to(teacher_logits.dtype).unsqueeze(-1) * alpha
+                    teacher_logits = teacher_logits * eff_alpha + self_teacher_logits * (1.0 - eff_alpha)
+                    del h_ext, h_self, eff_alpha
+                else:
+                    teacher_logits = teacher_logits.mul(alpha).add_(self_teacher_logits, alpha=1.0 - alpha)
                 del self_teacher_logits
 
             if self.use_thinking_machines_loss:
@@ -1939,6 +1962,12 @@ class OPSDTrainer(SFTTrainer):
                 base_entropy = self._chunked_entropy(
                     base_logits, temperature=self.temperature, top_k=self.top_k_loss
                 )
+                if ext_conf_mask is not None:
+                    # Preserve external-teacher confidence-advantaged tokens (H_ext < H_self)
+                    # instead of letting teacher_entropy_gate (h_t > h_ref) filter them out.
+                    base_entropy = torch.where(
+                        ext_conf_mask, torch.full_like(base_entropy, -1.0), base_entropy
+                    )
                 del outputs_base, base_logits
                 empty_cache()
 
@@ -2027,6 +2056,8 @@ class OPSDTrainer(SFTTrainer):
         self._metrics[mode]["mixed_loss"].append(float(loss.detach()))
         if self.teacher_reference_attn_bias_enabled and use_ref_this_step:
             self._metrics[mode]["teacher_ref_bias"].append(float(nominal_teacher_ref_bias))
+        if ext_conf_mask is not None:
+            self._metrics[mode]["ext_teacher_conf_gate_rate"].append(float(ext_conf_mask.float().mean().item()))
         if self.student_ref_attn_bias_start is not None:
             self._metrics[mode]["student_ref_active"].append(
                 1.0 if (student_ref_bias is not None and not student_ref_dropped) else 0.0
