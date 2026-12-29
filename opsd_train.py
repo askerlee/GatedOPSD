@@ -381,6 +381,35 @@ class CustomScriptArguments(ScriptArguments):
             "--external_teacher_conf_gate to activate on a token (default 0.1; eliminates low-entropy phrasing noise)."
         },
     )
+    guided_rollout_block_size: int = field(
+        default=0,
+        metadata={
+            "help": "If > 0 (e.g. 256) with --teacher_model_name_or_path and colocate vLLM, enables Block-Level "
+            "Entropy-Gated Speculative Rollouts (Half-OPSD): drafts block_size tokens with student vLLM, verifies "
+            "in parallel with student+external teacher, and intervenes with external teacher's top-1 token at the "
+            "first position where H_student - H_ext > guided_rollout_margin and ext_top1 != sampled_tok."
+        },
+    )
+    guided_rollout_prob: float = field(
+        default=0.5,
+        metadata={
+            "help": "Fraction of prompts per batch using entropy-gated guided rollouts when "
+            "guided_rollout_block_size > 0 (default 0.5 = Half-OPSD: 50% guided, 50% pure student)."
+        },
+    )
+    guided_rollout_margin: float = field(
+        default=0.2,
+        metadata={
+            "help": "Entropy advantage margin (H_student - H_ext > margin, in nats) required for external teacher "
+            "intervention during guided rollout generation (default 0.2)."
+        },
+    )
+    guided_rollout_max_interventions: int = field(
+        default=8,
+        metadata={
+            "help": "Maximum external teacher token interventions per guided rollout sequence (default 8)."
+        },
+    )
     adaptive_ref_stages: int = field(
         default=0,
         metadata={
@@ -613,6 +642,11 @@ if __name__ == "__main__":
             if script_args.external_teacher_conf_gate
             else ""
         )
+        + (
+            f"_grollb{script_args.guided_rollout_block_size}p{script_args.guided_rollout_prob:g}m{script_args.guided_rollout_margin:g}"
+            if script_args.guided_rollout_block_size > 0
+            else ""
+        )
         if training_args.teacher_model_name_or_path
         else ""
     )
@@ -758,6 +792,18 @@ if __name__ == "__main__":
                 "external_teacher_conf_margin": (
                     script_args.external_teacher_conf_margin
                     if (training_args.teacher_model_name_or_path and script_args.external_teacher_conf_gate)
+                    else None
+                ),
+                "guided_rollout_block_size": script_args.guided_rollout_block_size,
+                "guided_rollout_prob": (
+                    script_args.guided_rollout_prob if script_args.guided_rollout_block_size > 0 else None
+                ),
+                "guided_rollout_margin": (
+                    script_args.guided_rollout_margin if script_args.guided_rollout_block_size > 0 else None
+                ),
+                "guided_rollout_max_interventions": (
+                    script_args.guided_rollout_max_interventions
+                    if script_args.guided_rollout_block_size > 0
                     else None
                 ),
                 "teacher_use_reference": script_args.teacher_use_reference,
@@ -968,6 +1014,10 @@ if __name__ == "__main__":
         external_teacher_blend_alpha=script_args.external_teacher_blend_alpha,
         external_teacher_conf_gate=script_args.external_teacher_conf_gate,
         external_teacher_conf_margin=script_args.external_teacher_conf_margin,
+        guided_rollout_block_size=script_args.guided_rollout_block_size,
+        guided_rollout_prob=script_args.guided_rollout_prob,
+        guided_rollout_margin=script_args.guided_rollout_margin,
+        guided_rollout_max_interventions=script_args.guided_rollout_max_interventions,
         teacher_use_reference=script_args.teacher_use_reference,
         alternate_teacher_reference=script_args.alternate_teacher_reference,
         use_ema_teacher=script_args.use_ema_teacher,

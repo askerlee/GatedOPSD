@@ -546,6 +546,10 @@ class OPSDTrainer(SFTTrainer):
         external_teacher_blend_alpha: float = 1.0,
         external_teacher_conf_gate: bool = False,
         external_teacher_conf_margin: float = 0.1,
+        guided_rollout_block_size: int = 0,
+        guided_rollout_prob: float = 0.5,
+        guided_rollout_margin: float = 0.2,
+        guided_rollout_max_interventions: int = 8,
         teacher_use_reference: bool = True,
         alternate_teacher_reference: bool = False,
         use_ema_teacher: bool = False,
@@ -617,6 +621,18 @@ class OPSDTrainer(SFTTrainer):
         if not isfinite(external_teacher_conf_margin) or external_teacher_conf_margin < 0.0:
             raise ValueError(
                 f"external_teacher_conf_margin must be finite and >= 0, got {external_teacher_conf_margin}."
+            )
+        if guided_rollout_block_size < 0:
+            raise ValueError(f"guided_rollout_block_size must be >= 0, got {guided_rollout_block_size}.")
+        if guided_rollout_block_size > 0 and external_teacher_model is None:
+            raise ValueError("guided_rollout_block_size > 0 requires --teacher_model_name_or_path.")
+        if not isfinite(guided_rollout_prob) or not (0.0 <= guided_rollout_prob <= 1.0):
+            raise ValueError(f"guided_rollout_prob must be in [0, 1], got {guided_rollout_prob}.")
+        if not isfinite(guided_rollout_margin) or guided_rollout_margin < 0.0:
+            raise ValueError(f"guided_rollout_margin must be finite and >= 0, got {guided_rollout_margin}.")
+        if guided_rollout_max_interventions < 0:
+            raise ValueError(
+                f"guided_rollout_max_interventions must be >= 0, got {guided_rollout_max_interventions}."
             )
         if not isfinite(teacher_meta_attn_bias_value):
             raise ValueError("teacher_meta_attn_bias_value must be finite.")
@@ -812,6 +828,10 @@ class OPSDTrainer(SFTTrainer):
         self.external_teacher_blend_alpha = float(external_teacher_blend_alpha)
         self.external_teacher_conf_gate = bool(external_teacher_conf_gate)
         self.external_teacher_conf_margin = float(external_teacher_conf_margin)
+        self.guided_rollout_block_size = int(guided_rollout_block_size)
+        self.guided_rollout_prob = float(guided_rollout_prob)
+        self.guided_rollout_margin = float(guided_rollout_margin)
+        self.guided_rollout_max_interventions = int(guided_rollout_max_interventions)
         if self.external_teacher_model is not None:
             self.external_teacher_model.eval()
             self.external_teacher_model.requires_grad_(False)
@@ -2337,6 +2357,166 @@ class OPSDTrainer(SFTTrainer):
 
         return generated_tokens, new_attention_mask, new_labels
 
+    def _generate_guided_rollouts_vllm_colocate(
+        self,
+        prompts_text_for_vllm: list[str],
+        sampling_params,
+        max_completion_length: int,
+        temperature: float,
+    ) -> list[list[int]]:
+        """Block-level entropy-gated speculative rollouts (Half-OPSD).
+
+        For a random `guided_rollout_prob` fraction of prompts, drafts `guided_rollout_block_size`
+        tokens at a time with colocate vLLM (student), verifies each block in one parallel `no_grad`
+        pass with student + external teacher, and intervenes with the external teacher's top-1 token
+        at the first position where `H_student - H_ext > guided_rollout_margin` and `ext_top1 != sampled`.
+        Remaining prompts use standard full-length vLLM generation.
+        """
+        import copy
+
+        device = self.accelerator.device
+        n_prompts = len(prompts_text_for_vllm)
+        completion_ids: list[list[int] | None] = [None] * n_prompts
+
+        guided_idxs = [i for i in range(n_prompts) if random.random() < self.guided_rollout_prob]
+        plain_idxs = [i for i in range(n_prompts) if i not in set(guided_idxs)]
+
+        # 1. Plain unguided prompts: single standard full-length vLLM call
+        if plain_idxs:
+            plain_prompts = [prompts_text_for_vllm[i] for i in plain_idxs]
+            plain_outputs = self.vllm_engine.generate(
+                plain_prompts, sampling_params=sampling_params, use_tqdm=False
+            )
+            for i, out in zip(plain_idxs, plain_outputs):
+                completion_ids[i] = list(out.outputs[0].token_ids)
+
+        if not guided_idxs:
+            self._metrics["train"]["guided_rollout/frac_guided"].append(0.0)
+            return [c if c is not None else [] for c in completion_ids]
+
+        # 2. Guided prompts: block-level draft (vLLM) + parallel verify (student & external teacher)
+        block_size = self.guided_rollout_block_size
+        block_params = copy.copy(sampling_params)
+        block_params.max_tokens = block_size
+
+        eos_raw = self.processing_class.eos_token_id
+        eos_ids = set(eos_raw) if isinstance(eos_raw, (list, tuple, set)) else ({eos_raw} if eos_raw is not None else set())
+        pad_id = (
+            self.processing_class.pad_token_id
+            if self.processing_class.pad_token_id is not None
+            else (next(iter(eos_ids)) if eos_ids else 0)
+        )
+
+        prompt_ids_map = {
+            i: self.processing_class(prompts_text_for_vllm[i], add_special_tokens=False)["input_ids"]
+            for i in guided_idxs
+        }
+        gen_ids = {i: [] for i in guided_idxs}
+        done = {i: False for i in guided_idxs}
+        interventions = {i: 0 for i in guided_idxs}
+
+        student_eval_model = self.accelerator.unwrap_model(self.model)
+        was_training = student_eval_model.training
+        temp_denom = max(float(temperature), 1e-6)
+        max_rounds = (max_completion_length // max(1, block_size)) + self.guided_rollout_max_interventions + 2
+
+        try:
+            student_eval_model.eval()
+            for _ in range(max_rounds):
+                active = [
+                    i for i in guided_idxs if (not done[i]) and len(gen_ids[i]) < max_completion_length
+                ]
+                if not active:
+                    break
+
+                vllm_inputs = [
+                    {"prompt_token_ids": prompt_ids_map[i] + gen_ids[i]} for i in active
+                ]
+                block_outputs = self.vllm_engine.generate(
+                    vllm_inputs, sampling_params=block_params, use_tqdm=False
+                )
+                chunks = {}
+                for i, out in zip(active, block_outputs):
+                    rem = max_completion_length - len(gen_ids[i])
+                    chunks[i] = list(out.outputs[0].token_ids)[:rem]
+
+                verify_idxs = [
+                    i
+                    for i in active
+                    if interventions[i] < self.guided_rollout_max_interventions and len(chunks[i]) > 0
+                ]
+                accept_idxs = [i for i in active if i not in set(verify_idxs)]
+
+                for i in accept_idxs:
+                    ch = chunks[i]
+                    gen_ids[i].extend(ch)
+                    if (
+                        len(ch) == 0
+                        or len(ch) < block_size
+                        or any(t in eos_ids for t in ch)
+                        or len(gen_ids[i]) >= max_completion_length
+                    ):
+                        done[i] = True
+
+                if verify_idxs:
+                    seqs = [prompt_ids_map[i] + gen_ids[i] + chunks[i] for i in verify_idxs]
+                    max_len = max(len(s) for s in seqs)
+                    batch_ids = torch.full((len(seqs), max_len), pad_id, device=device, dtype=torch.long)
+                    batch_mask = torch.zeros((len(seqs), max_len), device=device, dtype=torch.long)
+                    for b, s in enumerate(seqs):
+                        batch_ids[b, : len(s)] = torch.tensor(s, device=device, dtype=torch.long)
+                        batch_mask[b, : len(s)] = 1
+
+                    with torch.no_grad():
+                        out_s = student_eval_model(
+                            input_ids=batch_ids, attention_mask=batch_mask, use_cache=False
+                        )
+                        out_t = self.external_teacher_model(
+                            input_ids=batch_ids, attention_mask=batch_mask, use_cache=False
+                        )
+                        for b, i in enumerate(verify_idxs):
+                            pref_len = len(prompt_ids_map[i]) + len(gen_ids[i])
+                            ch = chunks[i]
+                            c_len = len(ch)
+                            s_logits = out_s.logits[b, pref_len - 1 : pref_len + c_len - 1, :].float()
+                            t_logits = out_t.logits[b, pref_len - 1 : pref_len + c_len - 1, :].float()
+                            s_lp = F.log_softmax(s_logits / temp_denom, dim=-1)
+                            t_lp = F.log_softmax(t_logits / temp_denom, dim=-1)
+                            h_s = -(s_lp.exp() * s_lp).sum(dim=-1)
+                            h_t = -(t_lp.exp() * t_lp).sum(dim=-1)
+                            t_top1 = t_logits.argmax(dim=-1)
+                            ch_t = torch.tensor(ch, device=device, dtype=torch.long)
+                            trigger = ((h_s - h_t) > self.guided_rollout_margin) & (t_top1 != ch_t)
+                            if trigger.any():
+                                k = int(trigger.nonzero(as_tuple=False)[0].item())
+                                repl_tok = int(t_top1[k].item())
+                                gen_ids[i].extend(ch[:k])
+                                gen_ids[i].append(repl_tok)
+                                interventions[i] += 1
+                                if repl_tok in eos_ids or len(gen_ids[i]) >= max_completion_length:
+                                    done[i] = True
+                            else:
+                                gen_ids[i].extend(ch)
+                                if (
+                                    len(ch) < block_size
+                                    or any(t in eos_ids for t in ch)
+                                    or len(gen_ids[i]) >= max_completion_length
+                                ):
+                                    done[i] = True
+                    del out_s, out_t, batch_ids, batch_mask
+                    empty_cache()
+        finally:
+            if was_training:
+                student_eval_model.train()
+
+        for i in guided_idxs:
+            completion_ids[i] = gen_ids[i][:max_completion_length]
+
+        mean_int = sum(interventions.values()) / len(guided_idxs)
+        self._metrics["train"]["guided_rollout/frac_guided"].append(len(guided_idxs) / max(1, n_prompts))
+        self._metrics["train"]["guided_rollout/interventions_per_seq"].append(float(mean_int))
+        return [c if c is not None else [] for c in completion_ids]
+
     @profiling_decorator
     def _generate_on_policy_outputs_vllm(self, inputs, generation_config, pad_token_id=None):
         """Generate on-policy outputs from student prompts using vLLM."""
@@ -2420,29 +2600,45 @@ class OPSDTrainer(SFTTrainer):
                 guided_decoding=guided_decoding,
             )
 
-            if hasattr(self, "vllm_tp_group") and self.vllm_tensor_parallel_size > 1:
-                # Gather prompts from all ranks in the TP group and flatten.
-                # Each rank starts with its own prompts; after gathering, all ranks see the full group set.
-                orig_size = len(prompts_text_for_vllm)
-                gathered_prompts = [None for _ in range(self.vllm_tensor_parallel_size)]
-                torch.distributed.all_gather_object(
-                    gathered_prompts, prompts_text_for_vllm, group=self.vllm_tp_group
+            if (
+                self.guided_rollout_block_size > 0
+                and self.external_teacher_model is not None
+                and self.guided_rollout_prob > 0.0
+            ):
+                if hasattr(self, "vllm_tp_group") and self.vllm_tensor_parallel_size > 1:
+                    raise ValueError(
+                        "guided_rollout_block_size > 0 currently requires vllm_tensor_parallel_size == 1."
+                    )
+                completion_ids = self._generate_guided_rollouts_vllm_colocate(
+                    prompts_text_for_vllm=prompts_text_for_vllm,
+                    sampling_params=sampling_params,
+                    max_completion_length=max_completion_length,
+                    temperature=temperature,
                 )
-                all_prompts_text = [p for sublist in gathered_prompts for p in sublist]
             else:
-                all_prompts_text = prompts_text_for_vllm
+                if hasattr(self, "vllm_tp_group") and self.vllm_tensor_parallel_size > 1:
+                    # Gather prompts from all ranks in the TP group and flatten.
+                    # Each rank starts with its own prompts; after gathering, all ranks see the full group set.
+                    orig_size = len(prompts_text_for_vllm)
+                    gathered_prompts = [None for _ in range(self.vllm_tensor_parallel_size)]
+                    torch.distributed.all_gather_object(
+                        gathered_prompts, prompts_text_for_vllm, group=self.vllm_tp_group
+                    )
+                    all_prompts_text = [p for sublist in gathered_prompts for p in sublist]
+                else:
+                    all_prompts_text = prompts_text_for_vllm
 
-            all_outputs = self.vllm_engine.generate(
-                all_prompts_text, sampling_params=sampling_params, use_tqdm=False
-            )
-            completion_ids = [output.token_ids for outputs in all_outputs for output in outputs.outputs]
+                all_outputs = self.vllm_engine.generate(
+                    all_prompts_text, sampling_params=sampling_params, use_tqdm=False
+                )
+                completion_ids = [output.token_ids for outputs in all_outputs for output in outputs.outputs]
 
-            if hasattr(self, "vllm_tp_group") and self.vllm_tensor_parallel_size > 1:
-                # Slice completions for this rank within its TP group.
-                # Each rank generates all outputs — we keep only our share.
-                local_rank_in_group = torch.distributed.get_rank(group=self.vllm_tp_group)
-                tp_slice = slice(local_rank_in_group * orig_size, (local_rank_in_group + 1) * orig_size)
-                completion_ids = completion_ids[tp_slice]
+                if hasattr(self, "vllm_tp_group") and self.vllm_tensor_parallel_size > 1:
+                    # Slice completions for this rank within its TP group.
+                    # Each rank generates all outputs — we keep only our share.
+                    local_rank_in_group = torch.distributed.get_rank(group=self.vllm_tp_group)
+                    tp_slice = slice(local_rank_in_group * orig_size, (local_rank_in_group + 1) * orig_size)
+                    completion_ids = completion_ids[tp_slice]
 
             if self.vllm_enable_sleep_mode:
                 self.vllm_engine.sleep(level=2)
