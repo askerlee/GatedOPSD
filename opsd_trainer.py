@@ -2379,22 +2379,18 @@ class OPSDTrainer(SFTTrainer):
         completion_ids: list[list[int] | None] = [None] * n_prompts
 
         guided_idxs = [i for i in range(n_prompts) if random.random() < self.guided_rollout_prob]
-        plain_idxs = [i for i in range(n_prompts) if i not in set(guided_idxs)]
+        guided_set = set(guided_idxs)
 
-        # 1. Plain unguided prompts: single standard full-length vLLM call
-        if plain_idxs:
-            plain_prompts = [prompts_text_for_vllm[i] for i in plain_idxs]
-            plain_outputs = self.vllm_engine.generate(
-                plain_prompts, sampling_params=sampling_params, use_tqdm=False
-            )
-            for i, out in zip(plain_idxs, plain_outputs):
-                completion_ids[i] = list(out.outputs[0].token_ids)
-
+        # Fast path: if no prompts are guided this step, do one full-length vLLM call.
         if not guided_idxs:
+            plain_outputs = self.vllm_engine.generate(
+                prompts_text_for_vllm, sampling_params=sampling_params, use_tqdm=False
+            )
             self._metrics["train"]["guided_rollout/frac_guided"].append(0.0)
-            return [c if c is not None else [] for c in completion_ids]
+            return [list(out.outputs[0].token_ids) for out in plain_outputs]
 
-        # 2. Guided prompts: block-level draft (vLLM) + parallel verify (student & external teacher)
+        # Unified BS=N block loop: draft all active prompts (plain + guided) together in vLLM
+        # at full batch size, and run PyTorch verification/intervention only on guided_set.
         block_size = self.guided_rollout_block_size
         block_params = copy.copy(sampling_params)
         block_params.max_tokens = block_size
@@ -2409,10 +2405,10 @@ class OPSDTrainer(SFTTrainer):
 
         prompt_ids_map = {
             i: self.processing_class(prompts_text_for_vllm[i], add_special_tokens=False)["input_ids"]
-            for i in guided_idxs
+            for i in range(n_prompts)
         }
-        gen_ids = {i: [] for i in guided_idxs}
-        done = {i: False for i in guided_idxs}
+        gen_ids = {i: [] for i in range(n_prompts)}
+        done = {i: False for i in range(n_prompts)}
         interventions = {i: 0 for i in guided_idxs}
 
         student_eval_model = self.accelerator.unwrap_model(self.model)
@@ -2424,7 +2420,7 @@ class OPSDTrainer(SFTTrainer):
             student_eval_model.eval()
             for _ in range(max_rounds):
                 active = [
-                    i for i in guided_idxs if (not done[i]) and len(gen_ids[i]) < max_completion_length
+                    i for i in range(n_prompts) if (not done[i]) and len(gen_ids[i]) < max_completion_length
                 ]
                 if not active:
                     break
@@ -2443,7 +2439,9 @@ class OPSDTrainer(SFTTrainer):
                 verify_idxs = [
                     i
                     for i in active
-                    if interventions[i] < self.guided_rollout_max_interventions and len(chunks[i]) > 0
+                    if (i in guided_set)
+                    and interventions[i] < self.guided_rollout_max_interventions
+                    and len(chunks[i]) > 0
                 ]
                 accept_idxs = [i for i in active if i not in set(verify_idxs)]
 
@@ -2509,7 +2507,7 @@ class OPSDTrainer(SFTTrainer):
             if was_training:
                 student_eval_model.train()
 
-        for i in guided_idxs:
+        for i in range(n_prompts):
             completion_ids[i] = gen_ids[i][:max_completion_length]
 
         mean_int = sum(interventions.values()) / len(guided_idxs)
