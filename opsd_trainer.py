@@ -2378,7 +2378,16 @@ class OPSDTrainer(SFTTrainer):
         n_prompts = len(prompts_text_for_vllm)
         completion_ids: list[list[int] | None] = [None] * n_prompts
 
-        guided_idxs = [i for i in range(n_prompts) if random.random() < self.guided_rollout_prob]
+        # Pick the exact same count of guided prompts on every rank to avoid DDP stragglers.
+        exact_guided = n_prompts * self.guided_rollout_prob
+        n_guided = int(exact_guided)
+        frac = exact_guided - n_guided
+        if frac > 0.0:
+            step_rng = random.Random(int(getattr(self.state, "global_step", 0)) * 9973 + 17)
+            if step_rng.random() < frac:
+                n_guided += 1
+        n_guided = max(0, min(n_prompts, n_guided))
+        guided_idxs = sorted(random.sample(range(n_prompts), n_guided)) if n_guided > 0 else []
         guided_set = set(guided_idxs)
 
         # Fast path: if no prompts are guided this step, do one full-length vLLM call.
