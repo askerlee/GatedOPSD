@@ -1923,10 +1923,16 @@ class OPSDTrainer(SFTTrainer):
                     )
                     ext_conf_mask = h_ext < (h_self - self.external_teacher_conf_margin)
                     eff_alpha = ext_conf_mask.to(teacher_logits.dtype).unsqueeze(-1) * alpha
-                    teacher_logits = teacher_logits * eff_alpha + self_teacher_logits * (1.0 - eff_alpha)
+                    # Chunked in-place blend avoids 3x full [B, L, V] temporaries (~28 GiB at BS=8, L=4096)
+                    for _cs in range(0, teacher_logits.size(1), 512):
+                        _ce = _cs + 512
+                        _a = eff_alpha[:, _cs:_ce, :]
+                        teacher_logits[:, _cs:_ce, :].mul_(_a).add_(
+                            self_teacher_logits[:, _cs:_ce, :] * (1.0 - _a)
+                        )
                     del h_ext, h_self, eff_alpha
                 else:
-                    teacher_logits = teacher_logits.mul(alpha).add_(self_teacher_logits, alpha=1.0 - alpha)
+                    teacher_logits.mul_(alpha).add_(self_teacher_logits, alpha=1.0 - alpha)
                 del self_teacher_logits
 
             if self.use_thinking_machines_loss:
