@@ -205,7 +205,10 @@ def load_vllm_model(
         "enforce_eager": False,
     }
 
-    if tensor_parallel_size > 1 and visible_devices_include_uuid():
+    if tensor_parallel_size > 1 and (
+        visible_devices_include_uuid()
+        or "expandable_segments:True" in os.environ.get("PYTORCH_CUDA_ALLOC_CONF", "")
+    ):
         llm_config["disable_custom_all_reduce"] = True
 
     if lora_adapter_path is not None:
