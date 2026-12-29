@@ -2407,9 +2407,14 @@ class OPSDTrainer(SFTTrainer):
             i: self.processing_class(prompts_text_for_vllm[i], add_special_tokens=False)["input_ids"]
             for i in range(n_prompts)
         }
+        from transformers.cache_utils import DynamicCache
+
         gen_ids = {i: [] for i in range(n_prompts)}
         done = {i: False for i in range(n_prompts)}
         interventions = {i: 0 for i in guided_idxs}
+        cache_s: dict[int, DynamicCache] = {i: DynamicCache() for i in guided_idxs}
+        cache_t: dict[int, DynamicCache] = {i: DynamicCache() for i in guided_idxs}
+        cached_len: dict[int, int] = {i: 0 for i in guided_idxs}
 
         student_eval_model = self.accelerator.unwrap_model(self.model)
         was_training = student_eval_model.training
@@ -2455,29 +2460,35 @@ class OPSDTrainer(SFTTrainer):
                         or len(gen_ids[i]) >= max_completion_length
                     ):
                         done[i] = True
+                        cache_s.pop(i, None)
+                        cache_t.pop(i, None)
 
                 if verify_idxs:
-                    seqs = [prompt_ids_map[i] + gen_ids[i] + chunks[i] for i in verify_idxs]
-                    max_len = max(len(s) for s in seqs)
-                    batch_ids = torch.full((len(seqs), max_len), pad_id, device=device, dtype=torch.long)
-                    batch_mask = torch.zeros((len(seqs), max_len), device=device, dtype=torch.long)
-                    for b, s in enumerate(seqs):
-                        batch_ids[b, : len(s)] = torch.tensor(s, device=device, dtype=torch.long)
-                        batch_mask[b, : len(s)] = 1
-
                     with torch.no_grad():
-                        out_s = student_eval_model(
-                            input_ids=batch_ids, attention_mask=batch_mask, use_cache=False
-                        )
-                        out_t = self.external_teacher_model(
-                            input_ids=batch_ids, attention_mask=batch_mask, use_cache=False
-                        )
-                        for b, i in enumerate(verify_idxs):
-                            pref_len = len(prompt_ids_map[i]) + len(gen_ids[i])
+                        for i in verify_idxs:
                             ch = chunks[i]
                             c_len = len(ch)
-                            s_logits = out_s.logits[b, pref_len - 1 : pref_len + c_len - 1, :].float()
-                            t_logits = out_t.logits[b, pref_len - 1 : pref_len + c_len - 1, :].float()
+                            pref_len = len(prompt_ids_map[i]) + len(gen_ids[i])
+                            c_pos = cached_len[i]
+                            full_seq = prompt_ids_map[i] + gen_ids[i] + ch
+                            new_ids = torch.tensor(
+                                [full_seq[c_pos:]], device=device, dtype=torch.long
+                            )
+
+                            out_s = student_eval_model(
+                                input_ids=new_ids,
+                                past_key_values=cache_s[i],
+                                use_cache=True,
+                            )
+                            out_t = self.external_teacher_model(
+                                input_ids=new_ids,
+                                past_key_values=cache_t[i],
+                                use_cache=True,
+                            )
+
+                            start = (pref_len - 1) - c_pos
+                            s_logits = out_s.logits[0, start : start + c_len, :].float()
+                            t_logits = out_t.logits[0, start : start + c_len, :].float()
                             s_lp = F.log_softmax(s_logits / temp_denom, dim=-1)
                             t_lp = F.log_softmax(t_logits / temp_denom, dim=-1)
                             h_s = -(s_lp.exp() * s_lp).sum(dim=-1)
@@ -2491,19 +2502,31 @@ class OPSDTrainer(SFTTrainer):
                                 gen_ids[i].extend(ch[:k])
                                 gen_ids[i].append(repl_tok)
                                 interventions[i] += 1
+                                new_cached = pref_len + k
                                 if repl_tok in eos_ids or len(gen_ids[i]) >= max_completion_length:
                                     done[i] = True
                             else:
                                 gen_ids[i].extend(ch)
+                                new_cached = pref_len + c_len - 1
                                 if (
                                     len(ch) < block_size
                                     or any(t in eos_ids for t in ch)
                                     or len(gen_ids[i]) >= max_completion_length
                                 ):
                                     done[i] = True
-                    del out_s, out_t, batch_ids, batch_mask
-                    empty_cache()
+
+                            if done[i] or interventions[i] >= self.guided_rollout_max_interventions:
+                                cache_s.pop(i, None)
+                                cache_t.pop(i, None)
+                            else:
+                                cache_s[i].crop(new_cached)
+                                cache_t[i].crop(new_cached)
+                                cached_len[i] = new_cached
+                            del out_s, out_t, new_ids
         finally:
+            cache_s.clear()
+            cache_t.clear()
+            empty_cache()
             if was_training:
                 student_eval_model.train()
 
