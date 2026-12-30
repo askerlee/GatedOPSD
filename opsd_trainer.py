@@ -550,6 +550,7 @@ class OPSDTrainer(SFTTrainer):
         guided_rollout_prob: float = 0.5,
         guided_rollout_margin: float = 0.2,
         guided_rollout_max_interventions: int = 8,
+        guided_rollout_keypoint_weight: float = 0.0,
         teacher_use_reference: bool = True,
         alternate_teacher_reference: bool = False,
         use_ema_teacher: bool = False,
@@ -633,6 +634,10 @@ class OPSDTrainer(SFTTrainer):
         if guided_rollout_max_interventions < 0:
             raise ValueError(
                 f"guided_rollout_max_interventions must be >= 0, got {guided_rollout_max_interventions}."
+            )
+        if not isfinite(guided_rollout_keypoint_weight) or guided_rollout_keypoint_weight < 0.0:
+            raise ValueError(
+                f"guided_rollout_keypoint_weight must be finite and >= 0, got {guided_rollout_keypoint_weight}."
             )
         if not isfinite(teacher_meta_attn_bias_value):
             raise ValueError("teacher_meta_attn_bias_value must be finite.")
@@ -832,6 +837,8 @@ class OPSDTrainer(SFTTrainer):
         self.guided_rollout_prob = float(guided_rollout_prob)
         self.guided_rollout_margin = float(guided_rollout_margin)
         self.guided_rollout_max_interventions = int(guided_rollout_max_interventions)
+        self.guided_rollout_keypoint_weight = float(guided_rollout_keypoint_weight)
+        self._last_guided_keypoints: list[list[int]] | None = None
         if self.external_teacher_model is not None:
             self.external_teacher_model.eval()
             self.external_teacher_model.requires_grad_(False)
@@ -1900,6 +1907,30 @@ class OPSDTrainer(SFTTrainer):
             teacher_logits = outputs_teacher.logits[:, t_prompt_len - 1 : -1, :]
             del outputs_teacher
 
+            # Extract pure external-teacher logits at recorded guided-rollout keypoints
+            # BEFORE in-place blending with self_teacher_logits (~25 tokens = <10 MiB).
+            guided_kps = self._last_guided_keypoints if model.training else None
+            if model.training:
+                self._last_guided_keypoints = None
+            kp_mask = None
+            kp_teacher_logits = None
+            if (
+                self.guided_rollout_keypoint_weight > 0.0
+                and guided_kps is not None
+                and not self.use_thinking_machines_loss
+            ):
+                bsz, comp_len = teacher_logits.shape[0], teacher_logits.shape[1]
+                if len(guided_kps) == bsz:
+                    kp_mask = torch.zeros((bsz, comp_len), dtype=torch.bool, device=teacher_logits.device)
+                    for b_idx, pos_list in enumerate(guided_kps):
+                        for pos in pos_list:
+                            if 0 <= pos < comp_len and (
+                                shifted_labels is None or shifted_labels[b_idx, pos].item() != -100
+                            ):
+                                kp_mask[b_idx, pos] = True
+                    if kp_mask.any():
+                        kp_teacher_logits = teacher_logits[kp_mask].detach().clone()
+
             ext_conf_mask = None
             if self.external_teacher_model is not None and (
                 self.external_teacher_blend_alpha < 1.0 or self.external_teacher_conf_gate
@@ -2048,6 +2079,23 @@ class OPSDTrainer(SFTTrainer):
                 wr_recheck_ids=self._wr_recheck_ids if use_ref_this_step else None,
                 wr_all_ids=self._wr_all_ids if use_ref_this_step else None,
             )
+            kp_loss = None
+            if kp_teacher_logits is not None and kp_mask is not None and kp_mask.any():
+                kp_s_logits = student_logits_for_loss[kp_mask].unsqueeze(0)
+                kp_t_logits = kp_teacher_logits.unsqueeze(0)
+                kp_loss = self.generalized_jsd_loss(
+                    student_logits=kp_s_logits,
+                    teacher_logits=kp_t_logits,
+                    labels=None,
+                    beta=self.beta if use_ref_this_step else 1.0,
+                    temperature=self.temperature,
+                    top_k=self.top_k_loss,
+                    token_clip=self.jsd_token_clip if use_ref_this_step else None,
+                    token_clip_min=self.jsd_token_clip_min if use_ref_this_step else None,
+                    clip_mode=self.jsd_clip_mode,
+                    entropy_gate=False,
+                )
+                del kp_s_logits, kp_t_logits, kp_teacher_logits
             del student_logits_for_loss, teacher_logits_for_loss, base_entropy
 
         sft_loss = None
@@ -2072,11 +2120,16 @@ class OPSDTrainer(SFTTrainer):
             del outputs_sft, sft_logits, sft_labels
 
         loss = self.opsd_loss_weight * opsd_loss
+        if not self.use_thinking_machines_loss and kp_loss is not None:
+            loss = loss + self.guided_rollout_keypoint_weight * kp_loss
         if sft_loss is not None:
             loss = loss + self.sft_loss_weight * sft_loss
 
         mode = "train" if model.training else "eval"
         self._metrics[mode]["opsd_loss"].append(float(opsd_loss.detach()))
+        if not self.use_thinking_machines_loss and kp_loss is not None:
+            self._metrics[mode]["guided_rollout/keypoint_loss"].append(float(kp_loss.detach()))
+            self._metrics[mode]["guided_rollout/num_keypoints"].append(float(kp_mask.sum().item()))
         if sft_loss is not None:
             self._metrics[mode]["sft_loss"].append(float(sft_loss.detach()))
         self._metrics[mode]["mixed_loss"].append(float(loss.detach()))
@@ -2421,6 +2474,7 @@ class OPSDTrainer(SFTTrainer):
         gen_ids = {i: [] for i in range(n_prompts)}
         done = {i: False for i in range(n_prompts)}
         interventions = {i: 0 for i in guided_idxs}
+        keypoints: dict[int, list[int]] = {i: [] for i in range(n_prompts)}
         cache_s: dict[int, DynamicCache] = {i: DynamicCache() for i in guided_idxs}
         cache_t: dict[int, DynamicCache] = {i: DynamicCache() for i in guided_idxs}
         cached_len: dict[int, int] = {i: 0 for i in guided_idxs}
@@ -2510,6 +2564,7 @@ class OPSDTrainer(SFTTrainer):
                                 repl_tok = int(t_top1[k].item())
                                 gen_ids[i].extend(ch[:k])
                                 gen_ids[i].append(repl_tok)
+                                keypoints[i].append(len(gen_ids[i]) - 1)
                                 interventions[i] += 1
                                 new_cached = pref_len + k
                                 if repl_tok in eos_ids or len(gen_ids[i]) >= max_completion_length:
@@ -2542,6 +2597,10 @@ class OPSDTrainer(SFTTrainer):
         for i in range(n_prompts):
             completion_ids[i] = gen_ids[i][:max_completion_length]
 
+        self._last_guided_keypoints = [
+            [p for p in keypoints[i] if p < max_completion_length] for i in range(n_prompts)
+        ]
+
         mean_int = sum(interventions.values()) / len(guided_idxs)
         self._metrics["train"]["guided_rollout/frac_guided"].append(len(guided_idxs) / max(1, n_prompts))
         self._metrics["train"]["guided_rollout/interventions_per_seq"].append(float(mean_int))
@@ -2553,6 +2612,7 @@ class OPSDTrainer(SFTTrainer):
         import time
 
         device = self.accelerator.device
+        self._last_guided_keypoints = None
 
         prompts_text_for_vllm = self.processing_class.batch_decode(
             inputs["student_prompts"],

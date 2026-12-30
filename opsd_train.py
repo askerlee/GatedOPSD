@@ -410,6 +410,13 @@ class CustomScriptArguments(ScriptArguments):
             "help": "Maximum external teacher token interventions per guided rollout sequence (default 8)."
         },
     )
+    guided_rollout_keypoint_weight: float = field(
+        default=0.0,
+        metadata={
+            "help": "Extra loss weight on the recorded guided-rollout intervention keypoints (soft JSD against "
+            "pure external teacher logits, averaged over keypoint tokens; default 0.0 = disabled)."
+        },
+    )
     adaptive_ref_stages: int = field(
         default=0,
         metadata={
@@ -644,6 +651,11 @@ if __name__ == "__main__":
         )
         + (
             f"_grollb{script_args.guided_rollout_block_size}p{script_args.guided_rollout_prob:g}m{script_args.guided_rollout_margin:g}"
+            + (
+                f"kp{script_args.guided_rollout_keypoint_weight:g}"
+                if script_args.guided_rollout_keypoint_weight > 0.0
+                else ""
+            )
             if script_args.guided_rollout_block_size > 0
             else ""
         )
@@ -803,6 +815,11 @@ if __name__ == "__main__":
                 ),
                 "guided_rollout_max_interventions": (
                     script_args.guided_rollout_max_interventions
+                    if script_args.guided_rollout_block_size > 0
+                    else None
+                ),
+                "guided_rollout_keypoint_weight": (
+                    script_args.guided_rollout_keypoint_weight
                     if script_args.guided_rollout_block_size > 0
                     else None
                 ),
@@ -1018,6 +1035,7 @@ if __name__ == "__main__":
         guided_rollout_prob=script_args.guided_rollout_prob,
         guided_rollout_margin=script_args.guided_rollout_margin,
         guided_rollout_max_interventions=script_args.guided_rollout_max_interventions,
+        guided_rollout_keypoint_weight=script_args.guided_rollout_keypoint_weight,
         teacher_use_reference=script_args.teacher_use_reference,
         alternate_teacher_reference=script_args.alternate_teacher_reference,
         use_ema_teacher=script_args.use_ema_teacher,
