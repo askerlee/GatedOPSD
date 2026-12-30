@@ -551,6 +551,7 @@ class OPSDTrainer(SFTTrainer):
         guided_rollout_margin: float = 0.2,
         guided_rollout_max_interventions: int = 8,
         guided_rollout_keypoint_weight: float = 0.0,
+        guided_rollout_start_token: int = 0,
         teacher_use_reference: bool = True,
         alternate_teacher_reference: bool = False,
         use_ema_teacher: bool = False,
@@ -638,6 +639,10 @@ class OPSDTrainer(SFTTrainer):
         if not isfinite(guided_rollout_keypoint_weight) or guided_rollout_keypoint_weight < 0.0:
             raise ValueError(
                 f"guided_rollout_keypoint_weight must be finite and >= 0, got {guided_rollout_keypoint_weight}."
+            )
+        if guided_rollout_start_token < 0:
+            raise ValueError(
+                f"guided_rollout_start_token must be >= 0, got {guided_rollout_start_token}."
             )
         if not isfinite(teacher_meta_attn_bias_value):
             raise ValueError("teacher_meta_attn_bias_value must be finite.")
@@ -838,6 +843,7 @@ class OPSDTrainer(SFTTrainer):
         self.guided_rollout_margin = float(guided_rollout_margin)
         self.guided_rollout_max_interventions = int(guided_rollout_max_interventions)
         self.guided_rollout_keypoint_weight = float(guided_rollout_keypoint_weight)
+        self.guided_rollout_start_token = int(guided_rollout_start_token)
         self._last_guided_keypoints: list[list[int]] | None = None
         if self.external_teacher_model is not None:
             self.external_teacher_model.eval()
@@ -2443,8 +2449,9 @@ class OPSDTrainer(SFTTrainer):
         guided_idxs = sorted(random.sample(range(n_prompts), n_guided)) if n_guided > 0 else []
         guided_set = set(guided_idxs)
 
-        # Fast path: if no prompts are guided this step, do one full-length vLLM call.
-        if not guided_idxs:
+        # Fast path: if no prompts are guided or start_token covers the whole rollout, do one full vLLM call.
+        start_tok = min(self.guided_rollout_start_token, max_completion_length)
+        if not guided_idxs or start_tok >= max_completion_length:
             plain_outputs = self.vllm_engine.generate(
                 prompts_text_for_vllm, sampling_params=sampling_params, use_tqdm=False
             )
@@ -2479,10 +2486,31 @@ class OPSDTrainer(SFTTrainer):
         cache_t: dict[int, DynamicCache] = {i: DynamicCache() for i in guided_idxs}
         cached_len: dict[int, int] = {i: 0 for i in guided_idxs}
 
+        # Optional pure on-policy prefix before tail-only surgery (one fast BS=N vLLM call).
+        if start_tok > 0:
+            prefix_params = copy.copy(sampling_params)
+            prefix_params.max_tokens = start_tok
+            prefix_inputs = [{"prompt_token_ids": prompt_ids_map[i]} for i in range(n_prompts)]
+            prefix_outputs = self.vllm_engine.generate(
+                prefix_inputs, sampling_params=prefix_params, use_tqdm=False
+            )
+            for i, out in enumerate(prefix_outputs):
+                pref_ch = list(out.outputs[0].token_ids)[:start_tok]
+                gen_ids[i].extend(pref_ch)
+                if (
+                    len(pref_ch) < start_tok
+                    or any(t in eos_ids for t in pref_ch)
+                    or len(gen_ids[i]) >= max_completion_length
+                ):
+                    done[i] = True
+                    cache_s.pop(i, None)
+                    cache_t.pop(i, None)
+
         student_eval_model = self.accelerator.unwrap_model(self.model)
         was_training = student_eval_model.training
         temp_denom = max(float(temperature), 1e-6)
-        max_rounds = (max_completion_length // max(1, block_size)) + self.guided_rollout_max_interventions + 2
+        tail_len = max(0, max_completion_length - start_tok)
+        max_rounds = (tail_len // max(1, block_size)) + self.guided_rollout_max_interventions + 2
 
         try:
             student_eval_model.eval()

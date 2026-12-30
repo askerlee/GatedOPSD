@@ -417,6 +417,14 @@ class CustomScriptArguments(ScriptArguments):
             "pure external teacher logits, averaged over keypoint tokens; default 0.0 = disabled)."
         },
     )
+    guided_rollout_start_token: int = field(
+        default=0,
+        metadata={
+            "help": "Number of initial completion tokens to generate 100% on-policy in one fast vLLM call before "
+            "enabling block-level guided rollout intervention on the tail (default 0 = from token 0; e.g., 2048 "
+            "for tail-only surgery on 3072/4096 rollouts)."
+        },
+    )
     adaptive_ref_stages: int = field(
         default=0,
         metadata={
@@ -652,6 +660,11 @@ if __name__ == "__main__":
         + (
             f"_grollb{script_args.guided_rollout_block_size}p{script_args.guided_rollout_prob:g}m{script_args.guided_rollout_margin:g}"
             + (
+                f"s{script_args.guided_rollout_start_token}"
+                if script_args.guided_rollout_start_token > 0
+                else ""
+            )
+            + (
                 f"kp{script_args.guided_rollout_keypoint_weight:g}"
                 if script_args.guided_rollout_keypoint_weight > 0.0
                 else ""
@@ -820,6 +833,11 @@ if __name__ == "__main__":
                 ),
                 "guided_rollout_keypoint_weight": (
                     script_args.guided_rollout_keypoint_weight
+                    if script_args.guided_rollout_block_size > 0
+                    else None
+                ),
+                "guided_rollout_start_token": (
+                    script_args.guided_rollout_start_token
                     if script_args.guided_rollout_block_size > 0
                     else None
                 ),
@@ -1036,6 +1054,7 @@ if __name__ == "__main__":
         guided_rollout_margin=script_args.guided_rollout_margin,
         guided_rollout_max_interventions=script_args.guided_rollout_max_interventions,
         guided_rollout_keypoint_weight=script_args.guided_rollout_keypoint_weight,
+        guided_rollout_start_token=script_args.guided_rollout_start_token,
         teacher_use_reference=script_args.teacher_use_reference,
         alternate_teacher_reference=script_args.alternate_teacher_reference,
         use_ema_teacher=script_args.use_ema_teacher,
