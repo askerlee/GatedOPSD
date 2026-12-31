@@ -381,7 +381,7 @@ class CustomScriptArguments(ScriptArguments):
             "--external_teacher_conf_gate to activate on a token (default 0.1; eliminates low-entropy phrasing noise)."
         },
     )
-    external_teacher_delta_gamma: float = field(
+    external_teacher_ref_delta: float = field(
         default=0.0,
         metadata={
             "help": "If > 0 (e.g. 1.0), replaces the self-teacher fallback with Reference-Delta Logit Transfer: "
@@ -667,8 +667,8 @@ if __name__ == "__main__":
             else ""
         )
         + (
-            f"_delta{script_args.external_teacher_delta_gamma:g}"
-            if script_args.external_teacher_delta_gamma > 0.0
+            f"_refdelta{script_args.external_teacher_ref_delta:g}"
+            if script_args.external_teacher_ref_delta > 0.0
             else ""
         )
         + (
@@ -833,9 +833,9 @@ if __name__ == "__main__":
                     if (training_args.teacher_model_name_or_path and script_args.external_teacher_conf_gate)
                     else None
                 ),
-                "external_teacher_delta_gamma": (
-                    script_args.external_teacher_delta_gamma
-                    if (training_args.teacher_model_name_or_path and script_args.external_teacher_delta_gamma > 0.0)
+                "external_teacher_ref_delta": (
+                    script_args.external_teacher_ref_delta
+                    if (training_args.teacher_model_name_or_path and script_args.external_teacher_ref_delta > 0.0)
                     else None
                 ),
                 "guided_rollout_block_size": script_args.guided_rollout_block_size,
@@ -1068,7 +1068,7 @@ if __name__ == "__main__":
         external_teacher_blend_alpha=script_args.external_teacher_blend_alpha,
         external_teacher_conf_gate=script_args.external_teacher_conf_gate,
         external_teacher_conf_margin=script_args.external_teacher_conf_margin,
-        external_teacher_delta_gamma=script_args.external_teacher_delta_gamma,
+        external_teacher_ref_delta=script_args.external_teacher_ref_delta,
         guided_rollout_block_size=script_args.guided_rollout_block_size,
         guided_rollout_prob=script_args.guided_rollout_prob,
         guided_rollout_margin=script_args.guided_rollout_margin,

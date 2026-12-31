@@ -546,7 +546,7 @@ class OPSDTrainer(SFTTrainer):
         external_teacher_blend_alpha: float = 1.0,
         external_teacher_conf_gate: bool = False,
         external_teacher_conf_margin: float = 0.1,
-        external_teacher_delta_gamma: float = 0.0,
+        external_teacher_ref_delta: float = 0.0,
         guided_rollout_block_size: int = 0,
         guided_rollout_prob: float = 0.5,
         guided_rollout_margin: float = 0.2,
@@ -625,9 +625,9 @@ class OPSDTrainer(SFTTrainer):
             raise ValueError(
                 f"external_teacher_conf_margin must be finite and >= 0, got {external_teacher_conf_margin}."
             )
-        if not isfinite(external_teacher_delta_gamma) or external_teacher_delta_gamma < 0.0:
+        if not isfinite(external_teacher_ref_delta) or external_teacher_ref_delta < 0.0:
             raise ValueError(
-                f"external_teacher_delta_gamma must be finite and >= 0, got {external_teacher_delta_gamma}."
+                f"external_teacher_ref_delta must be finite and >= 0, got {external_teacher_ref_delta}."
             )
         if guided_rollout_block_size < 0:
             raise ValueError(f"guided_rollout_block_size must be >= 0, got {guided_rollout_block_size}.")
@@ -843,7 +843,7 @@ class OPSDTrainer(SFTTrainer):
         self.external_teacher_blend_alpha = float(external_teacher_blend_alpha)
         self.external_teacher_conf_gate = bool(external_teacher_conf_gate)
         self.external_teacher_conf_margin = float(external_teacher_conf_margin)
-        self.external_teacher_delta_gamma = float(external_teacher_delta_gamma)
+        self.external_teacher_ref_delta = float(external_teacher_ref_delta)
         self.guided_rollout_block_size = int(guided_rollout_block_size)
         self.guided_rollout_prob = float(guided_rollout_prob)
         self.guided_rollout_margin = float(guided_rollout_margin)
@@ -1946,7 +1946,7 @@ class OPSDTrainer(SFTTrainer):
             ext_conf_mask = None
             if (
                 self.external_teacher_model is not None
-                and self.external_teacher_delta_gamma > 0.0
+                and self.external_teacher_ref_delta > 0.0
                 and use_ref_this_step
                 and student_ref_bias is not None
             ):
@@ -2001,7 +2001,7 @@ class OPSDTrainer(SFTTrainer):
                 self_s_logits = outputs_self_s.logits[:, t_prompt_len - 1 : -1, :]
                 del outputs_self_s, s_4d_mask
 
-                gamma = self.external_teacher_delta_gamma
+                gamma = self.external_teacher_ref_delta
                 if self.external_teacher_conf_gate:
                     h_ext = self._chunked_entropy(
                         ext_s_logits, temperature=self.temperature, top_k=self.top_k_loss
