@@ -546,6 +546,7 @@ class OPSDTrainer(SFTTrainer):
         external_teacher_blend_alpha: float = 1.0,
         external_teacher_conf_gate: bool = False,
         external_teacher_conf_margin: float = 0.1,
+        external_teacher_delta_gamma: float = 0.0,
         guided_rollout_block_size: int = 0,
         guided_rollout_prob: float = 0.5,
         guided_rollout_margin: float = 0.2,
@@ -623,6 +624,10 @@ class OPSDTrainer(SFTTrainer):
         if not isfinite(external_teacher_conf_margin) or external_teacher_conf_margin < 0.0:
             raise ValueError(
                 f"external_teacher_conf_margin must be finite and >= 0, got {external_teacher_conf_margin}."
+            )
+        if not isfinite(external_teacher_delta_gamma) or external_teacher_delta_gamma < 0.0:
+            raise ValueError(
+                f"external_teacher_delta_gamma must be finite and >= 0, got {external_teacher_delta_gamma}."
             )
         if guided_rollout_block_size < 0:
             raise ValueError(f"guided_rollout_block_size must be >= 0, got {guided_rollout_block_size}.")
@@ -838,6 +843,7 @@ class OPSDTrainer(SFTTrainer):
         self.external_teacher_blend_alpha = float(external_teacher_blend_alpha)
         self.external_teacher_conf_gate = bool(external_teacher_conf_gate)
         self.external_teacher_conf_margin = float(external_teacher_conf_margin)
+        self.external_teacher_delta_gamma = float(external_teacher_delta_gamma)
         self.guided_rollout_block_size = int(guided_rollout_block_size)
         self.guided_rollout_prob = float(guided_rollout_prob)
         self.guided_rollout_margin = float(guided_rollout_margin)
@@ -1938,7 +1944,87 @@ class OPSDTrainer(SFTTrainer):
                         kp_teacher_logits = teacher_logits[kp_mask].detach().clone()
 
             ext_conf_mask = None
-            if self.external_teacher_model is not None and (
+            if (
+                self.external_teacher_model is not None
+                and self.external_teacher_delta_gamma > 0.0
+                and use_ref_this_step
+                and student_ref_bias is not None
+            ):
+                # Reference-Delta Logit Transfer (+ optional ConfGate):
+                #   z_delta = z_4B_frozen(S) + gamma * (z_ext(T) - z_ext(S))
+                #   If conf_gate: z_teacher = eff_alpha * z_ext(T) + (1 - eff_alpha) * z_delta
+                #   Else:         z_teacher = z_delta
+                ds_plugin = getattr(self.accelerator.state, "deepspeed_plugin", None)
+                is_zero3 = ds_plugin is not None and getattr(ds_plugin, "zero_stage", 0) == 3
+                self_teacher_model = model if is_zero3 else self.accelerator.unwrap_model(model)
+                self_teacher_ctx = (
+                    self.accelerator.unwrap_model(model).disable_adapter()
+                    if is_peft_model(model)
+                    else nullcontext()
+                )
+                s_4d_mask = self._build_teacher_reference_biased_attention_mask(
+                    inputs["teacher_attention_mask"],
+                    inputs.get("teacher_reference_mask"),
+                    t_prompt_len,
+                    teacher_logits.dtype,
+                    meta_mask=inputs.get("teacher_meta_mask"),
+                    ref_bias_override=student_ref_bias,
+                )
+                with (
+                    self._teacher_sdpa_attention(self.external_teacher_model),
+                    self._noisy_teacher_reference(
+                        self.external_teacher_model,
+                        inputs.get("teacher_reference_mask"),
+                        inputs.get("apply_reference_noise", True),
+                    ),
+                ):
+                    outputs_ext_s = self.external_teacher_model(
+                        input_ids=t_input_ids,
+                        attention_mask=s_4d_mask,
+                    )
+                ext_s_logits = outputs_ext_s.logits[:, t_prompt_len - 1 : -1, :]
+                del outputs_ext_s
+
+                with self_teacher_ctx:
+                    with (
+                        self._teacher_sdpa_attention(self_teacher_model),
+                        self._noisy_teacher_reference(
+                            self_teacher_model,
+                            inputs.get("teacher_reference_mask"),
+                            inputs.get("apply_reference_noise", True),
+                        ),
+                    ):
+                        outputs_self_s = self_teacher_model(
+                            input_ids=t_input_ids,
+                            attention_mask=s_4d_mask,
+                        )
+                self_s_logits = outputs_self_s.logits[:, t_prompt_len - 1 : -1, :]
+                del outputs_self_s, s_4d_mask
+
+                gamma = self.external_teacher_delta_gamma
+                if self.external_teacher_conf_gate:
+                    h_ext = self._chunked_entropy(
+                        ext_s_logits, temperature=self.temperature, top_k=self.top_k_loss
+                    )
+                    h_self = self._chunked_entropy(
+                        self_s_logits, temperature=self.temperature, top_k=self.top_k_loss
+                    )
+                    ext_conf_mask = h_ext < (h_self - self.external_teacher_conf_margin)
+                    eff_alpha = ext_conf_mask.to(teacher_logits.dtype).unsqueeze(-1) * self.external_teacher_blend_alpha
+                    for _cs in range(0, teacher_logits.size(1), 512):
+                        _ce = _cs + 512
+                        _t = teacher_logits[:, _cs:_ce, :]
+                        _z_delta = self_s_logits[:, _cs:_ce, :] + gamma * (_t - ext_s_logits[:, _cs:_ce, :])
+                        _a = eff_alpha[:, _cs:_ce, :]
+                        _t.mul_(_a).add_(_z_delta * (1.0 - _a))
+                    del h_ext, h_self, eff_alpha
+                else:
+                    for _cs in range(0, teacher_logits.size(1), 512):
+                        _ce = _cs + 512
+                        _t = teacher_logits[:, _cs:_ce, :]
+                        _t.sub_(ext_s_logits[:, _cs:_ce, :]).mul_(gamma).add_(self_s_logits[:, _cs:_ce, :])
+                del ext_s_logits, self_s_logits
+            elif self.external_teacher_model is not None and (
                 self.external_teacher_blend_alpha < 1.0 or self.external_teacher_conf_gate
             ):
                 ds_plugin = getattr(self.accelerator.state, "deepspeed_plugin", None)
@@ -2102,46 +2188,6 @@ class OPSDTrainer(SFTTrainer):
                     entropy_gate=False,
                 )
                 del kp_s_logits, kp_t_logits, kp_teacher_logits
-            self_only_adapt_loss = None
-            if (
-                self.adaptive_ref_stages >= 2
-                and model.training
-                and use_ref_this_step
-                and not student_ref_dropped
-                and ext_conf_mask is not None
-            ):
-                with torch.no_grad():
-                    if shifted_labels is not None:
-                        self_labels = torch.where(
-                            ext_conf_mask, torch.full_like(shifted_labels, -100), shifted_labels
-                        )
-                    else:
-                        self_labels = torch.where(
-                            ext_conf_mask,
-                            torch.full(ext_conf_mask.shape, -100, dtype=torch.long, device=ext_conf_mask.device),
-                            torch.zeros(ext_conf_mask.shape, dtype=torch.long, device=ext_conf_mask.device),
-                        )
-                    if (self_labels != -100).any():
-                        self_only_loss = self.generalized_jsd_loss(
-                            student_logits=student_logits_for_loss.detach(),
-                            teacher_logits=teacher_logits_for_loss,
-                            labels=self_labels,
-                            beta=self.beta,
-                            temperature=self.temperature,
-                            top_k=self.top_k_loss,
-                            token_clip=self.jsd_token_clip,
-                            token_clip_min=self.jsd_token_clip_min,
-                            clip_mode=self.jsd_clip_mode,
-                            entropy_gate=self.teacher_entropy_gate,
-                            base_entropy=base_entropy,
-                            wr_pos_weight=self.wr_pos_weight,
-                            wr_wrap_ids=self._wr_wrap_ids,
-                            wr_recheck_ids=self._wr_recheck_ids,
-                            wr_all_ids=self._wr_all_ids,
-                        )
-                        self_only_adapt_loss = float(self_only_loss.item())
-                        del self_only_loss
-                    del self_labels
             del student_logits_for_loss, teacher_logits_for_loss, base_entropy
 
         sft_loss = None
@@ -2191,14 +2237,7 @@ class OPSDTrainer(SFTTrainer):
                 self._metrics[mode]["student_ref_bias"].append(float(nominal_student_ref_bias))
         if self.adaptive_ref_stages >= 2 and model.training and use_ref_this_step:
             if not student_ref_dropped:
-                adapt_val = (
-                    self_only_adapt_loss
-                    if (not self.use_thinking_machines_loss and self_only_adapt_loss is not None)
-                    else float(opsd_loss.detach())
-                )
-                self._adapt_step_losses.append(adapt_val)
-                if not self.use_thinking_machines_loss and self_only_adapt_loss is not None:
-                    self._metrics[mode]["self_teacher_opsd_loss"].append(float(self_only_adapt_loss))
+                self._adapt_step_losses.append(float(opsd_loss.detach()))
             self._metrics[mode]["adaptive_stage"].append(float(self._adapt_stage))
             self._metrics[mode]["adaptive_in_transition"].append(1.0 if self._adapt_in_transition else 0.0)
             if self._adapt_ema_loss is not None:
