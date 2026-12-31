@@ -2102,6 +2102,46 @@ class OPSDTrainer(SFTTrainer):
                     entropy_gate=False,
                 )
                 del kp_s_logits, kp_t_logits, kp_teacher_logits
+            self_only_adapt_loss = None
+            if (
+                self.adaptive_ref_stages >= 2
+                and model.training
+                and use_ref_this_step
+                and not student_ref_dropped
+                and ext_conf_mask is not None
+            ):
+                with torch.no_grad():
+                    if shifted_labels is not None:
+                        self_labels = torch.where(
+                            ext_conf_mask, torch.full_like(shifted_labels, -100), shifted_labels
+                        )
+                    else:
+                        self_labels = torch.where(
+                            ext_conf_mask,
+                            torch.full(ext_conf_mask.shape, -100, dtype=torch.long, device=ext_conf_mask.device),
+                            torch.zeros(ext_conf_mask.shape, dtype=torch.long, device=ext_conf_mask.device),
+                        )
+                    if (self_labels != -100).any():
+                        self_only_loss = self.generalized_jsd_loss(
+                            student_logits=student_logits_for_loss.detach(),
+                            teacher_logits=teacher_logits_for_loss,
+                            labels=self_labels,
+                            beta=self.beta,
+                            temperature=self.temperature,
+                            top_k=self.top_k_loss,
+                            token_clip=self.jsd_token_clip,
+                            token_clip_min=self.jsd_token_clip_min,
+                            clip_mode=self.jsd_clip_mode,
+                            entropy_gate=self.teacher_entropy_gate,
+                            base_entropy=base_entropy,
+                            wr_pos_weight=self.wr_pos_weight,
+                            wr_wrap_ids=self._wr_wrap_ids,
+                            wr_recheck_ids=self._wr_recheck_ids,
+                            wr_all_ids=self._wr_all_ids,
+                        )
+                        self_only_adapt_loss = float(self_only_loss.item())
+                        del self_only_loss
+                    del self_labels
             del student_logits_for_loss, teacher_logits_for_loss, base_entropy
 
         sft_loss = None
@@ -2151,7 +2191,14 @@ class OPSDTrainer(SFTTrainer):
                 self._metrics[mode]["student_ref_bias"].append(float(nominal_student_ref_bias))
         if self.adaptive_ref_stages >= 2 and model.training and use_ref_this_step:
             if not student_ref_dropped:
-                self._adapt_step_losses.append(float(opsd_loss.detach()))
+                adapt_val = (
+                    self_only_adapt_loss
+                    if (not self.use_thinking_machines_loss and self_only_adapt_loss is not None)
+                    else float(opsd_loss.detach())
+                )
+                self._adapt_step_losses.append(adapt_val)
+                if not self.use_thinking_machines_loss and self_only_adapt_loss is not None:
+                    self._metrics[mode]["self_teacher_opsd_loss"].append(float(self_only_adapt_loss))
             self._metrics[mode]["adaptive_stage"].append(float(self._adapt_stage))
             self._metrics[mode]["adaptive_in_transition"].append(1.0 if self._adapt_in_transition else 0.0)
             if self._adapt_ema_loss is not None:
