@@ -2285,10 +2285,13 @@ class OPSDTrainer(SFTTrainer):
                 if fork_num_tokens > 0 and n_valid > 0:
                     fork_s = student_logits_for_loss[fork_valid_mask].unsqueeze(0)
                     fork_t = teacher_logits_for_loss[fork_valid_mask].unsqueeze(0)
+                    fork_labels = torch.zeros(
+                        (1, fork_num_tokens), dtype=torch.long, device=fork_s.device
+                    )
                     fork_jsd = self.generalized_jsd_loss(
                         student_logits=fork_s,
                         teacher_logits=fork_t,
-                        labels=None,
+                        labels=fork_labels,
                         beta=self.beta if use_ref_this_step else 1.0,
                         temperature=self.temperature,
                         top_k=self.top_k_loss,
@@ -2302,7 +2305,7 @@ class OPSDTrainer(SFTTrainer):
                         * (fork_num_tokens / n_valid)
                         * fork_jsd
                     )
-                    del fork_s, fork_t, fork_jsd
+                    del fork_s, fork_t, fork_labels, fork_jsd
             del student_logits_for_loss, teacher_logits_for_loss, base_entropy
 
         sft_loss = None
