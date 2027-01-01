@@ -839,7 +839,13 @@ class OPSDTrainer(SFTTrainer):
         self.alternate_teacher_reference = bool(alternate_teacher_reference)
         self.teacher_use_reference = True if self.alternate_teacher_reference else bool(teacher_use_reference)
         self._teacher_ref_call_count = 0
-        self.external_teacher_model = external_teacher_model
+        if external_teacher_model is None:
+            self.external_teacher_models = []
+        elif isinstance(external_teacher_model, (list, tuple)):
+            self.external_teacher_models = [m for m in external_teacher_model if m is not None]
+        else:
+            self.external_teacher_models = [external_teacher_model]
+        self.external_teacher_model = self.external_teacher_models[0] if self.external_teacher_models else None
         self.external_teacher_blend_alpha = float(external_teacher_blend_alpha)
         self.external_teacher_conf_gate = bool(external_teacher_conf_gate)
         self.external_teacher_conf_margin = float(external_teacher_conf_margin)
@@ -851,10 +857,10 @@ class OPSDTrainer(SFTTrainer):
         self.guided_rollout_keypoint_weight = float(guided_rollout_keypoint_weight)
         self.guided_rollout_start_token = int(guided_rollout_start_token)
         self._last_guided_keypoints: list[list[int]] | None = None
-        if self.external_teacher_model is not None:
-            self.external_teacher_model.eval()
-            self.external_teacher_model.requires_grad_(False)
-            self.external_teacher_model.to(self.accelerator.device)
+        for _ext_m in self.external_teacher_models:
+            _ext_m.eval()
+            _ext_m.requires_grad_(False)
+            _ext_m.to(self.accelerator.device)
         self.use_ema_teacher = use_ema_teacher
         self.ema_decay = ema_decay
         self.opsd_loss_weight = opsd_loss_weight
@@ -1896,28 +1902,66 @@ class OPSDTrainer(SFTTrainer):
             t_attention_mask = inputs["student_attention_mask"]
             t_prompt_len = student_prompt_len
 
+        h_ext_list = None
         with torch.no_grad(), teacher_adapter_context:
-            if use_ref_this_step:
-                with (
-                    self._teacher_sdpa_attention(teacher_model),
-                    self._noisy_teacher_reference(
-                        teacher_model,
-                        inputs.get("teacher_reference_mask"),
-                        inputs.get("apply_reference_noise", True),
-                    ),
-                ):
+            if len(self.external_teacher_models) > 1:
+                n_ext = len(self.external_teacher_models)
+                h_ext_list = [] if self.external_teacher_conf_gate else None
+                teacher_logits = None
+                for ext_m in self.external_teacher_models:
+                    if use_ref_this_step:
+                        with (
+                            self._teacher_sdpa_attention(ext_m),
+                            self._noisy_teacher_reference(
+                                ext_m,
+                                inputs.get("teacher_reference_mask"),
+                                inputs.get("apply_reference_noise", True),
+                            ),
+                        ):
+                            out_i = ext_m(
+                                input_ids=t_input_ids,
+                                attention_mask=t_attention_mask,
+                            )
+                    else:
+                        out_i = ext_m(
+                            input_ids=t_input_ids,
+                            attention_mask=t_attention_mask,
+                        )
+                    logits_i = out_i.logits[:, t_prompt_len - 1 : -1, :]
+                    del out_i
+                    if h_ext_list is not None:
+                        h_ext_list.append(
+                            self._chunked_entropy(
+                                logits_i, temperature=self.temperature, top_k=self.top_k_loss
+                            )
+                        )
+                    if teacher_logits is None:
+                        teacher_logits = logits_i.mul_(1.0 / n_ext)
+                    else:
+                        teacher_logits.add_(logits_i, alpha=1.0 / n_ext)
+                        del logits_i
+            else:
+                if use_ref_this_step:
+                    with (
+                        self._teacher_sdpa_attention(teacher_model),
+                        self._noisy_teacher_reference(
+                            teacher_model,
+                            inputs.get("teacher_reference_mask"),
+                            inputs.get("apply_reference_noise", True),
+                        ),
+                    ):
+                        outputs_teacher = teacher_model(
+                            input_ids=t_input_ids,
+                            attention_mask=t_attention_mask,
+                        )
+                else:
                     outputs_teacher = teacher_model(
                         input_ids=t_input_ids,
                         attention_mask=t_attention_mask,
                     )
-            else:
-                outputs_teacher = teacher_model(
-                    input_ids=t_input_ids,
-                    attention_mask=t_attention_mask,
-                )
 
-            teacher_logits = outputs_teacher.logits[:, t_prompt_len - 1 : -1, :]
-            del outputs_teacher
+                teacher_logits = outputs_teacher.logits[:, t_prompt_len - 1 : -1, :]
+                del outputs_teacher
 
             # Extract pure external-teacher logits at recorded guided-rollout keypoints
             # BEFORE in-place blending with self_teacher_logits (~25 tokens = <10 MiB).
@@ -2058,13 +2102,21 @@ class OPSDTrainer(SFTTrainer):
                 del outputs_self_teacher
                 alpha = self.external_teacher_blend_alpha
                 if self.external_teacher_conf_gate:
-                    h_ext = self._chunked_entropy(
-                        teacher_logits, temperature=self.temperature, top_k=self.top_k_loss
-                    )
                     h_self = self._chunked_entropy(
                         self_teacher_logits, temperature=self.temperature, top_k=self.top_k_loss
                     )
-                    ext_conf_mask = h_ext < (h_self - self.external_teacher_conf_margin)
+                    if h_ext_list is not None:
+                        # Consensus AND gate: activate only where EVERY external teacher beats self_teacher
+                        ext_conf_mask = torch.ones_like(h_self, dtype=torch.bool)
+                        for _h_ext_i in h_ext_list:
+                            ext_conf_mask &= _h_ext_i < (h_self - self.external_teacher_conf_margin)
+                        del h_ext_list
+                    else:
+                        h_ext = self._chunked_entropy(
+                            teacher_logits, temperature=self.temperature, top_k=self.top_k_loss
+                        )
+                        ext_conf_mask = h_ext < (h_self - self.external_teacher_conf_margin)
+                        del h_ext
                     eff_alpha = ext_conf_mask.to(teacher_logits.dtype).unsqueeze(-1) * alpha
                     # Chunked in-place blend avoids 3x full [B, L, V] temporaries (~28 GiB at BS=8, L=4096)
                     for _cs in range(0, teacher_logits.size(1), 512):
@@ -2073,7 +2125,7 @@ class OPSDTrainer(SFTTrainer):
                         teacher_logits[:, _cs:_ce, :].mul_(_a).add_(
                             self_teacher_logits[:, _cs:_ce, :] * (1.0 - _a)
                         )
-                    del h_ext, h_self, eff_alpha
+                    del h_self, eff_alpha
                 else:
                     teacher_logits.mul_(alpha).add_(self_teacher_logits, alpha=1.0 - alpha)
                 del self_teacher_logits

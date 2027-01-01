@@ -654,8 +654,15 @@ if __name__ == "__main__":
         )
 
     # Use custom run_config if provided, otherwise generate automatic name
+    # Support comma-separated list of external teachers (e.g. "Qwen/Qwen3-8B,Qwen/Qwen3-14B")
+    ext_teacher_paths = (
+        [p.strip() for p in training_args.teacher_model_name_or_path.split(",") if p.strip()]
+        if training_args.teacher_model_name_or_path
+        else []
+    )
+    ext_teacher_names = "+".join(Path(p.rstrip("/")).name for p in ext_teacher_paths)
     ext_teacher_suffix = (
-        f"_teacher-{Path(training_args.teacher_model_name_or_path.rstrip('/')).name}"
+        f"_teacher-{ext_teacher_names}"
         + (
             f"_blend{script_args.external_teacher_blend_alpha:g}"
             if script_args.external_teacher_blend_alpha < 1.0
@@ -1001,26 +1008,30 @@ if __name__ == "__main__":
             training_args.ddp_find_unused_parameters = False
 
     external_teacher_model = None
-    if training_args.teacher_model_name_or_path:
+    if ext_teacher_paths:
         from copy import copy
 
-        teacher_model_args = copy(model_args)
-        teacher_model_args.model_name_or_path = training_args.teacher_model_name_or_path
-        print(f"\n{'='*80}")
-        print(f"Loading external frozen teacher model: {training_args.teacher_model_name_or_path}")
-        print(f"Teacher uses reference prompt: {script_args.teacher_use_reference}")
-        print(f"{'='*80}\n")
+        loaded_ext_teachers = []
         teacher_load_kwargs = dict(model_kwargs)
         teacher_load_kwargs.pop("device_map", None)
-        external_teacher_model = load_model_for_training(
-            teacher_model_args,
-            teacher_load_kwargs,
-            model_loader=script_args.model_loader,
-        )
-        external_teacher_model.eval()
-        external_teacher_model.requires_grad_(False)
-        if hasattr(external_teacher_model, "config"):
-            external_teacher_model.config.use_cache = False
+        for t_path in ext_teacher_paths:
+            teacher_model_args = copy(model_args)
+            teacher_model_args.model_name_or_path = t_path
+            print(f"\n{'='*80}")
+            print(f"Loading external frozen teacher model: {t_path}")
+            print(f"Teacher uses reference prompt: {script_args.teacher_use_reference}")
+            print(f"{'='*80}\n")
+            t_model = load_model_for_training(
+                teacher_model_args,
+                teacher_load_kwargs,
+                model_loader=script_args.model_loader,
+            )
+            t_model.eval()
+            t_model.requires_grad_(False)
+            if hasattr(t_model, "config"):
+                t_model.config.use_cache = False
+            loaded_ext_teachers.append(t_model)
+        external_teacher_model = loaded_ext_teachers if len(loaded_ext_teachers) > 1 else loaded_ext_teachers[0]
 
     tokenizer = AutoTokenizer.from_pretrained(
         model_args.model_name_or_path,
