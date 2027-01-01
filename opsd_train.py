@@ -396,6 +396,14 @@ class CustomScriptArguments(ScriptArguments):
             "(default 1.0 = unweighted; e.g. 4.0 prevents ultra-sparse fork gates like 0.35% tokens from diluting)."
         },
     )
+    external_teacher_fork_only: bool = field(
+        default=False,
+        metadata={
+            "help": "When --external_teacher_conf_gate is enabled, compute distillation loss ONLY on tokens that "
+            "pass the external-teacher confidence gate (zeroing out the non-fork self-teacher tokens), normalized "
+            "by total valid completion tokens and scaled by --external_teacher_fork_weight."
+        },
+    )
     external_teacher_ref_delta: float = field(
         default=0.0,
         metadata={
@@ -686,6 +694,7 @@ if __name__ == "__main__":
         + (
             f"_confgate{script_args.external_teacher_conf_margin:g}"
             + ("disagree" if script_args.external_teacher_conf_top1_disagree else "")
+            + ("forkonly" if script_args.external_teacher_fork_only else "")
             if script_args.external_teacher_conf_gate
             else ""
         )
@@ -1102,6 +1111,7 @@ if __name__ == "__main__":
         external_teacher_conf_margin=script_args.external_teacher_conf_margin,
         external_teacher_conf_top1_disagree=script_args.external_teacher_conf_top1_disagree,
         external_teacher_fork_weight=script_args.external_teacher_fork_weight,
+        external_teacher_fork_only=script_args.external_teacher_fork_only,
         external_teacher_ref_delta=script_args.external_teacher_ref_delta,
         guided_rollout_block_size=script_args.guided_rollout_block_size,
         guided_rollout_prob=script_args.guided_rollout_prob,

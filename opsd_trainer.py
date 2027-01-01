@@ -548,6 +548,7 @@ class OPSDTrainer(SFTTrainer):
         external_teacher_conf_margin: float = 0.1,
         external_teacher_conf_top1_disagree: bool = False,
         external_teacher_fork_weight: float = 1.0,
+        external_teacher_fork_only: bool = False,
         external_teacher_ref_delta: float = 0.0,
         guided_rollout_block_size: int = 0,
         guided_rollout_prob: float = 0.5,
@@ -631,6 +632,8 @@ class OPSDTrainer(SFTTrainer):
             raise ValueError(
                 f"external_teacher_fork_weight must be finite and >= 1.0, got {external_teacher_fork_weight}."
             )
+        if external_teacher_fork_only and not external_teacher_conf_gate:
+            raise ValueError("external_teacher_fork_only=True requires external_teacher_conf_gate=True.")
         if not isfinite(external_teacher_ref_delta) or external_teacher_ref_delta < 0.0:
             raise ValueError(
                 f"external_teacher_ref_delta must be finite and >= 0, got {external_teacher_ref_delta}."
@@ -857,6 +860,7 @@ class OPSDTrainer(SFTTrainer):
         self.external_teacher_conf_margin = float(external_teacher_conf_margin)
         self.external_teacher_conf_top1_disagree = bool(external_teacher_conf_top1_disagree)
         self.external_teacher_fork_weight = float(external_teacher_fork_weight)
+        self.external_teacher_fork_only = bool(external_teacher_fork_only)
         self.external_teacher_ref_delta = float(external_teacher_ref_delta)
         self.guided_rollout_block_size = int(guided_rollout_block_size)
         self.guided_rollout_prob = float(guided_rollout_prob)
@@ -2233,23 +2237,61 @@ class OPSDTrainer(SFTTrainer):
             # Temperature is applied inside generalized_jsd_loss
             # On unprivileged (no-reference) microbatches, use unclipped Reverse KL (beta=1.0, standard OPD);
             # on privileged (reference) microbatches, use configured self.beta + clipping.
-            opsd_loss = self.generalized_jsd_loss(
-                student_logits=student_logits_for_loss,
-                teacher_logits=teacher_logits_for_loss,
-                labels=shifted_labels,
-                beta=self.beta if use_ref_this_step else 1.0,
-                temperature=self.temperature,  # Let the function handle temperature
-                top_k=self.top_k_loss,
-                token_clip=self.jsd_token_clip if use_ref_this_step else None,
-                token_clip_min=self.jsd_token_clip_min if use_ref_this_step else None,
-                clip_mode=self.jsd_clip_mode,
-                entropy_gate=self.teacher_entropy_gate if use_ref_this_step else False,
-                base_entropy=base_entropy if use_ref_this_step else None,
-                wr_pos_weight=self.wr_pos_weight if use_ref_this_step else 1.0,
-                wr_wrap_ids=self._wr_wrap_ids if use_ref_this_step else None,
-                wr_recheck_ids=self._wr_recheck_ids if use_ref_this_step else None,
-                wr_all_ids=self._wr_all_ids if use_ref_this_step else None,
-            )
+            fork_extra_loss = None
+            fork_num_tokens = 0
+            if self.external_teacher_fork_only and ext_conf_mask is not None:
+                valid_mask = (
+                    (shifted_labels != -100)
+                    if shifted_labels is not None
+                    else torch.ones_like(ext_conf_mask, dtype=torch.bool)
+                )
+                fork_valid_mask = ext_conf_mask & valid_mask
+                n_valid = int(valid_mask.sum().item())
+                fork_num_tokens = int(fork_valid_mask.sum().item())
+                if fork_num_tokens > 0 and n_valid > 0:
+                    fork_s = student_logits_for_loss[fork_valid_mask].unsqueeze(0)
+                    fork_t = teacher_logits_for_loss[fork_valid_mask].unsqueeze(0)
+                    fork_labels = torch.zeros(
+                        (1, fork_num_tokens), dtype=torch.long, device=fork_s.device
+                    )
+                    fork_jsd = self.generalized_jsd_loss(
+                        student_logits=fork_s,
+                        teacher_logits=fork_t,
+                        labels=fork_labels,
+                        beta=self.beta if use_ref_this_step else 1.0,
+                        temperature=self.temperature,
+                        top_k=self.top_k_loss,
+                        token_clip=self.jsd_token_clip if use_ref_this_step else None,
+                        token_clip_min=self.jsd_token_clip_min if use_ref_this_step else None,
+                        clip_mode=self.jsd_clip_mode,
+                        entropy_gate=False,
+                    )
+                    opsd_loss = (
+                        self.external_teacher_fork_weight
+                        * (fork_num_tokens / n_valid)
+                        * fork_jsd
+                    )
+                    del fork_s, fork_t, fork_labels, fork_jsd
+                else:
+                    opsd_loss = student_logits_for_loss.sum() * 0.0
+            else:
+                opsd_loss = self.generalized_jsd_loss(
+                    student_logits=student_logits_for_loss,
+                    teacher_logits=teacher_logits_for_loss,
+                    labels=shifted_labels,
+                    beta=self.beta if use_ref_this_step else 1.0,
+                    temperature=self.temperature,  # Let the function handle temperature
+                    top_k=self.top_k_loss,
+                    token_clip=self.jsd_token_clip if use_ref_this_step else None,
+                    token_clip_min=self.jsd_token_clip_min if use_ref_this_step else None,
+                    clip_mode=self.jsd_clip_mode,
+                    entropy_gate=self.teacher_entropy_gate if use_ref_this_step else False,
+                    base_entropy=base_entropy if use_ref_this_step else None,
+                    wr_pos_weight=self.wr_pos_weight if use_ref_this_step else 1.0,
+                    wr_wrap_ids=self._wr_wrap_ids if use_ref_this_step else None,
+                    wr_recheck_ids=self._wr_recheck_ids if use_ref_this_step else None,
+                    wr_all_ids=self._wr_all_ids if use_ref_this_step else None,
+                )
             kp_loss = None
             if kp_teacher_logits is not None and kp_mask is not None and kp_mask.any():
                 kp_s_logits = student_logits_for_loss[kp_mask].unsqueeze(0)
@@ -2267,10 +2309,9 @@ class OPSDTrainer(SFTTrainer):
                     entropy_gate=False,
                 )
                 del kp_s_logits, kp_t_logits, kp_teacher_logits
-            fork_extra_loss = None
-            fork_num_tokens = 0
             if (
-                self.external_teacher_fork_weight > 1.0
+                not self.external_teacher_fork_only
+                and self.external_teacher_fork_weight > 1.0
                 and ext_conf_mask is not None
                 and ext_conf_mask.any()
             ):
@@ -2344,6 +2385,9 @@ class OPSDTrainer(SFTTrainer):
             self._metrics[mode]["guided_rollout/num_keypoints"].append(float(kp_mask.sum().item()))
         if not self.use_thinking_machines_loss and fork_extra_loss is not None:
             self._metrics[mode]["ext_teacher/fork_extra_loss"].append(float(fork_extra_loss.detach()))
+        if not self.use_thinking_machines_loss and (
+            fork_extra_loss is not None or self.external_teacher_fork_only
+        ):
             self._metrics[mode]["ext_teacher/num_forks"].append(float(fork_num_tokens))
         if sft_loss is not None:
             self._metrics[mode]["sft_loss"].append(float(sft_loss.detach()))
