@@ -172,10 +172,19 @@ def main():
     for ckpt in args.checkpoints:
         cp = Path(ckpt)
         label = f"{cp.parent.name}/{cp.name}" if cp.name.startswith("checkpoint-") else cp.name
-        peft_m = PeftModel.from_pretrained(base_model, str(cp)).eval()
-        c_rows, w_rows = eval_model(peft_m)
-        records.append((label, c_rows, w_rows))
-        base_model = peft_m.unload()
+        if (cp / "adapter_config.json").exists():
+            peft_m = PeftModel.from_pretrained(base_model, str(cp)).eval()
+            c_rows, w_rows = eval_model(peft_m)
+            records.append((label, c_rows, w_rows))
+            base_model = peft_m.unload()
+        else:
+            full_m = AutoModelForCausalLM.from_pretrained(
+                str(cp), torch_dtype=torch.bfloat16, attn_implementation="sdpa", device_map="cuda"
+            ).eval()
+            c_rows, w_rows = eval_model(full_m)
+            records.append((label, c_rows, w_rows))
+            del full_m
+            torch.cuda.empty_cache()
 
     print(f"\nEvaluated {len(records)} models in {time.time() - t0:.1f}s.")
     print("=" * 124)
