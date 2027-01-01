@@ -546,6 +546,8 @@ class OPSDTrainer(SFTTrainer):
         external_teacher_blend_alpha: float = 1.0,
         external_teacher_conf_gate: bool = False,
         external_teacher_conf_margin: float = 0.1,
+        external_teacher_conf_top1_disagree: bool = False,
+        external_teacher_fork_weight: float = 1.0,
         external_teacher_ref_delta: float = 0.0,
         guided_rollout_block_size: int = 0,
         guided_rollout_prob: float = 0.5,
@@ -624,6 +626,10 @@ class OPSDTrainer(SFTTrainer):
         if not isfinite(external_teacher_conf_margin) or external_teacher_conf_margin < 0.0:
             raise ValueError(
                 f"external_teacher_conf_margin must be finite and >= 0, got {external_teacher_conf_margin}."
+            )
+        if not isfinite(external_teacher_fork_weight) or external_teacher_fork_weight < 1.0:
+            raise ValueError(
+                f"external_teacher_fork_weight must be finite and >= 1.0, got {external_teacher_fork_weight}."
             )
         if not isfinite(external_teacher_ref_delta) or external_teacher_ref_delta < 0.0:
             raise ValueError(
@@ -849,6 +855,8 @@ class OPSDTrainer(SFTTrainer):
         self.external_teacher_blend_alpha = float(external_teacher_blend_alpha)
         self.external_teacher_conf_gate = bool(external_teacher_conf_gate)
         self.external_teacher_conf_margin = float(external_teacher_conf_margin)
+        self.external_teacher_conf_top1_disagree = bool(external_teacher_conf_top1_disagree)
+        self.external_teacher_fork_weight = float(external_teacher_fork_weight)
         self.external_teacher_ref_delta = float(external_teacher_ref_delta)
         self.guided_rollout_block_size = int(guided_rollout_block_size)
         self.guided_rollout_prob = float(guided_rollout_prob)
@@ -1903,10 +1911,16 @@ class OPSDTrainer(SFTTrainer):
             t_prompt_len = student_prompt_len
 
         h_ext_list = None
+        top1_ext_list = None
         with torch.no_grad(), teacher_adapter_context:
             if len(self.external_teacher_models) > 1:
                 n_ext = len(self.external_teacher_models)
                 h_ext_list = [] if self.external_teacher_conf_gate else None
+                top1_ext_list = (
+                    []
+                    if (self.external_teacher_conf_gate and self.external_teacher_conf_top1_disagree)
+                    else None
+                )
                 teacher_logits = None
                 for ext_m in self.external_teacher_models:
                     if use_ref_this_step:
@@ -1935,6 +1949,8 @@ class OPSDTrainer(SFTTrainer):
                                 logits_i, temperature=self.temperature, top_k=self.top_k_loss
                             )
                         )
+                    if top1_ext_list is not None:
+                        top1_ext_list.append(logits_i.argmax(dim=-1))
                     if teacher_logits is None:
                         teacher_logits = logits_i.mul_(1.0 / n_ext)
                     else:
@@ -2117,6 +2133,17 @@ class OPSDTrainer(SFTTrainer):
                         )
                         ext_conf_mask = h_ext < (h_self - self.external_teacher_conf_margin)
                         del h_ext
+                    if self.external_teacher_conf_top1_disagree:
+                        top1_self = self_teacher_logits.argmax(dim=-1)
+                        if top1_ext_list is not None:
+                            top1_agree = torch.ones_like(ext_conf_mask, dtype=torch.bool)
+                            for _t_i in top1_ext_list[1:]:
+                                top1_agree &= _t_i == top1_ext_list[0]
+                            ext_conf_mask &= top1_agree & (top1_ext_list[0] != top1_self)
+                            del top1_ext_list, top1_agree
+                        else:
+                            ext_conf_mask &= teacher_logits.argmax(dim=-1) != top1_self
+                        del top1_self
                     eff_alpha = ext_conf_mask.to(teacher_logits.dtype).unsqueeze(-1) * alpha
                     # Chunked in-place blend avoids 3x full [B, L, V] temporaries (~28 GiB at BS=8, L=4096)
                     for _cs in range(0, teacher_logits.size(1), 512):
@@ -2240,6 +2267,42 @@ class OPSDTrainer(SFTTrainer):
                     entropy_gate=False,
                 )
                 del kp_s_logits, kp_t_logits, kp_teacher_logits
+            fork_extra_loss = None
+            fork_num_tokens = 0
+            if (
+                self.external_teacher_fork_weight > 1.0
+                and ext_conf_mask is not None
+                and ext_conf_mask.any()
+            ):
+                valid_mask = (
+                    (shifted_labels != -100)
+                    if shifted_labels is not None
+                    else torch.ones_like(ext_conf_mask, dtype=torch.bool)
+                )
+                fork_valid_mask = ext_conf_mask & valid_mask
+                n_valid = int(valid_mask.sum().item())
+                fork_num_tokens = int(fork_valid_mask.sum().item())
+                if fork_num_tokens > 0 and n_valid > 0:
+                    fork_s = student_logits_for_loss[fork_valid_mask].unsqueeze(0)
+                    fork_t = teacher_logits_for_loss[fork_valid_mask].unsqueeze(0)
+                    fork_jsd = self.generalized_jsd_loss(
+                        student_logits=fork_s,
+                        teacher_logits=fork_t,
+                        labels=None,
+                        beta=self.beta if use_ref_this_step else 1.0,
+                        temperature=self.temperature,
+                        top_k=self.top_k_loss,
+                        token_clip=self.jsd_token_clip if use_ref_this_step else None,
+                        token_clip_min=self.jsd_token_clip_min if use_ref_this_step else None,
+                        clip_mode=self.jsd_clip_mode,
+                        entropy_gate=False,
+                    )
+                    fork_extra_loss = (
+                        (self.external_teacher_fork_weight - 1.0)
+                        * (fork_num_tokens / n_valid)
+                        * fork_jsd
+                    )
+                    del fork_s, fork_t, fork_jsd
             del student_logits_for_loss, teacher_logits_for_loss, base_entropy
 
         sft_loss = None
@@ -2266,6 +2329,8 @@ class OPSDTrainer(SFTTrainer):
         loss = self.opsd_loss_weight * opsd_loss
         if not self.use_thinking_machines_loss and kp_loss is not None:
             loss = loss + self.guided_rollout_keypoint_weight * kp_loss
+        if not self.use_thinking_machines_loss and fork_extra_loss is not None:
+            loss = loss + self.opsd_loss_weight * fork_extra_loss
         if sft_loss is not None:
             loss = loss + self.sft_loss_weight * sft_loss
 
@@ -2274,6 +2339,9 @@ class OPSDTrainer(SFTTrainer):
         if not self.use_thinking_machines_loss and kp_loss is not None:
             self._metrics[mode]["guided_rollout/keypoint_loss"].append(float(kp_loss.detach()))
             self._metrics[mode]["guided_rollout/num_keypoints"].append(float(kp_mask.sum().item()))
+        if not self.use_thinking_machines_loss and fork_extra_loss is not None:
+            self._metrics[mode]["ext_teacher/fork_extra_loss"].append(float(fork_extra_loss.detach()))
+            self._metrics[mode]["ext_teacher/num_forks"].append(float(fork_num_tokens))
         if sft_loss is not None:
             self._metrics[mode]["sft_loss"].append(float(sft_loss.detach()))
         self._metrics[mode]["mixed_loss"].append(float(loss.detach()))

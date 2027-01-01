@@ -381,6 +381,21 @@ class CustomScriptArguments(ScriptArguments):
             "--external_teacher_conf_gate to activate on a token (default 0.1; eliminates low-entropy phrasing noise)."
         },
     )
+    external_teacher_conf_top1_disagree: bool = field(
+        default=False,
+        metadata={
+            "help": "When --external_teacher_conf_gate is enabled, additionally require top-1 consensus disagreement: "
+            "all external teachers must agree on the same top-1 token AND differ from frozen self-teacher's top-1 "
+            "(argmax(z_ext_0) == ... == argmax(z_ext_k) != argmax(z_self))."
+        },
+    )
+    external_teacher_fork_weight: float = field(
+        default=1.0,
+        metadata={
+            "help": "Total per-token loss weight (>= 1.0) on tokens where --external_teacher_conf_gate activates "
+            "(default 1.0 = unweighted; e.g. 4.0 prevents ultra-sparse fork gates like 0.35% tokens from diluting)."
+        },
+    )
     external_teacher_ref_delta: float = field(
         default=0.0,
         metadata={
@@ -670,7 +685,13 @@ if __name__ == "__main__":
         )
         + (
             f"_confgate{script_args.external_teacher_conf_margin:g}"
+            + ("disagree" if script_args.external_teacher_conf_top1_disagree else "")
             if script_args.external_teacher_conf_gate
+            else ""
+        )
+        + (
+            f"_fw{script_args.external_teacher_fork_weight:g}"
+            if script_args.external_teacher_fork_weight > 1.0
             else ""
         )
         + (
@@ -1079,6 +1100,8 @@ if __name__ == "__main__":
         external_teacher_blend_alpha=script_args.external_teacher_blend_alpha,
         external_teacher_conf_gate=script_args.external_teacher_conf_gate,
         external_teacher_conf_margin=script_args.external_teacher_conf_margin,
+        external_teacher_conf_top1_disagree=script_args.external_teacher_conf_top1_disagree,
+        external_teacher_fork_weight=script_args.external_teacher_fork_weight,
         external_teacher_ref_delta=script_args.external_teacher_ref_delta,
         guided_rollout_block_size=script_args.guided_rollout_block_size,
         guided_rollout_prob=script_args.guided_rollout_prob,
