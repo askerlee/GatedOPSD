@@ -336,9 +336,21 @@ def evaluate_math500(
     elif dataset_name.lower() == "hmmt25":
         dataset = load_dataset("MathArena/hmmt_feb_2025", split="train", trust_remote_code=True)
         print(f"Loaded MathArena/hmmt_feb_2025 dataset with {len(dataset)} problems")
+    elif dataset_name.lower() == "aime26":
+        dataset = load_dataset("MathArena/aime_2026", split="train")
+        print(f"Loaded MathArena/aime_2026 dataset with {len(dataset)} problems")
+    elif dataset_name.lower() == "hmmt26":
+        dataset = load_dataset("MathArena/hmmt_feb_2026", split="train")
+        print(f"Loaded MathArena/hmmt_feb_2026 dataset with {len(dataset)} problems")
+    elif dataset_name.lower() == "brumo25":
+        dataset = load_dataset("MathArena/brumo_2025", split="train")
+        print(f"Loaded MathArena/brumo_2025 dataset with {len(dataset)} problems")
+    elif dataset_name.lower() == "beyondaime":
+        dataset = load_dataset("ByteDance-Seed/BeyondAIME", split="test")
+        print(f"Loaded ByteDance-Seed/BeyondAIME dataset with {len(dataset)} problems")
     else:
         raise ValueError(
-            f"Unknown dataset: {dataset_name}. Choose 'math500', 'amo-bench', 'aime24', 'aime25', 'hmmt25', 'minerva', or 'amc23'"
+            f"Unknown dataset: {dataset_name}. Choose 'math500', 'amo-bench', 'aime24', 'aime25', 'hmmt25', 'aime26', 'hmmt26', 'brumo25', 'beyondaime', 'minerva', or 'amc23'"
         )
 
     # Limit to num_samples if specified
@@ -420,10 +432,14 @@ def evaluate_math500(
             problem = example["problem"]
             gt_answer = str(example["answer"])
             question_id = example.get("problem_idx", None)
-        elif dataset_name.lower() == "hmmt25":
+        elif dataset_name.lower() in ("hmmt25", "aime26", "hmmt26", "brumo25"):
             problem = example["problem"]
             gt_answer = str(example["answer"])
             question_id = example.get("problem_idx", None)
+        elif dataset_name.lower() == "beyondaime":
+            problem = example["problem"]
+            gt_answer = str(example["answer"])
+            question_id = None
         else:
             # MATH500 format
             problem = example["problem"]
@@ -709,7 +725,7 @@ def main():
         "--dataset",
         type=str,
         default="math500",
-        choices=["math500", "amo-bench", "aime24", "aime25", "hmmt25", "minerva", "amc23"],
+        choices=["math500", "amo-bench", "aime24", "aime25", "hmmt25", "aime26", "hmmt26", "brumo25", "beyondaime", "minerva", "amc23"],
         help="Dataset to use for evaluation (default: math500)",
     )
     parser.add_argument(
