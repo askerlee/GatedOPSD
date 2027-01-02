@@ -86,6 +86,10 @@ if (( ${#datasets[@]} == 0 )); then
     datasets=(aime24)
 fi
 
+if [[ "${tracking_args[0]:-}" == "--standalone" && -z "${OPSD_EVAL_WANDB_RUN_ID:-}" ]]; then
+    export OPSD_EVAL_WANDB_RUN_ID="$(python3 -c 'import uuid; print(uuid.uuid4().hex[:8])')"
+fi
+
 if (( ${#steps[@]} == 0 )); then
     steps=(25 50 75 100)
 fi

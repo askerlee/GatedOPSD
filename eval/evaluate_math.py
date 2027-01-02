@@ -153,9 +153,10 @@ def generate_graded_answers(
                 )
                 progress.update(len(generations))
                 if wandb_run is not None:
+                    use_explicit_step = standalone and not os.environ.get("OPSD_EVAL_WANDB_RUN_ID")
                     wandb_run.log(
                         {progress_metric: num_completed, accuracy_metric: 100 * accuracy},
-                        step=num_completed if standalone else None,
+                        step=num_completed if use_explicit_step else None,
                         commit=True,
                     )
 
@@ -640,6 +641,7 @@ def evaluation_tracking(args):
             return nullcontext()
 
     entity = os.environ.get("OPSD_EVAL_WANDB_ENTITY") or None
+    standalone_run_id = os.environ.get("OPSD_EVAL_WANDB_RUN_ID") or None
     if args.standalone:
         checkpoint = Path(args.checkpoint_dir) if args.checkpoint_dir else None
         if checkpoint is None:
@@ -654,10 +656,17 @@ def evaluation_tracking(args):
         checkpoint_prefix, _, checkpoint_iter = checkpoint_name.partition("-")
         if checkpoint_prefix == "checkpoint" and checkpoint_iter.isdecimal():
             checkpoint_name = f"iter{checkpoint_iter}"
-        run_name = f"{experiment_name}-{checkpoint_name}-{args.dataset}"
+        if standalone_run_id:
+            run_name = os.environ.get("OPSD_EVAL_WANDB_RUN_NAME") or f"{experiment_name}-{checkpoint_name}"
+        else:
+            run_name = f"{experiment_name}-{checkpoint_name}-{args.dataset}"
     try:
         if args.standalone:
-            run = wandb.init(project=project or "OPSD", entity=entity, name=run_name)
+            init_kwargs = {"project": project or "OPSD", "entity": entity, "name": run_name}
+            if standalone_run_id:
+                init_kwargs["id"] = standalone_run_id
+                init_kwargs["resume"] = "allow"
+            run = wandb.init(**init_kwargs)
         else:
             run = wandb.init(id=run_id, project=project, entity=entity, resume="must")
     except wandb.errors.UsageError as error:
