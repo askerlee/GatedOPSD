@@ -58,10 +58,16 @@ from trl.trainer.sft_trainer import SFTTrainer
 from trl.trainer.utils import (
     DataCollatorForChatML,
     disable_dropout_in_model,
-    empty_cache,
+    empty_cache as _trl_empty_cache,
     ensure_master_addr_port,
     pad,
 )
+
+
+def empty_cache():
+    if os.environ.get("OPSD_KEEP_CUDA_CACHE", "0") == "1":
+        return
+    _trl_empty_cache()
 from trl.experimental.gold.gold_config import GOLDConfig
 from data_collator import SelfDistillationDataCollator
 from vllm_gpu_uuid import enable_vllm_registry_gpu_uuid_support
